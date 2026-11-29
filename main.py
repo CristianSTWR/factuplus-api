@@ -5487,7 +5487,44 @@ async def sync_batch(
                         "empresa_uuid": str(producto.empresa_uuid),
                         "producto_id": str(producto.id),
                         "version": producto.version,
-                        "sync_cursor": producto.sync_cursor
+                        "sync_cursor": producto.sync_cursor,
+
+                        "producto": {
+                            "id": str(producto.id),
+                            "empresa_uuid": str(producto.empresa_uuid),
+
+                            "codigo_barras": producto.codigo_barras,
+                            "codigo_balanza": producto.codigo_balanza,
+                            "codigo_interno": producto.codigo_interno,
+
+                            "es_balanza": producto.es_balanza,
+                            "nombre": producto.nombre,
+
+                            "precio": float(producto.precio or 0),
+                            "costo": float(producto.costo or 0),
+                            "margen": float(producto.margen or 0),
+
+                            "stock": float(producto.stock or 0),
+                            "stock_minimo": float(producto.stock_minimo or 0),
+
+                            "itbis": float(producto.itbis or 0),
+
+                            "unidad_id": str(producto.unidad_id),
+                            "activo": producto.activo,
+
+                            "version": producto.version,
+                            "sync_cursor": producto.sync_cursor,
+
+                            "created_at": (
+                                producto.created_at.isoformat()
+                                if producto.created_at else None
+                            ),
+
+                            "updated_at": (
+                                producto.updated_at.isoformat()
+                                if producto.updated_at else None
+                            )
+                        }
                     })
                         
             
