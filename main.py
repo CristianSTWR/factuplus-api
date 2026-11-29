@@ -24856,3 +24856,131 @@ async def registrar_productos(
             status_code=500,
             detail="No se pudieron registrar los productos"
         )
+
+
+
+@app.get("/productos/{producto_id}/historial-stock")
+async def obtener_historial_stock(
+    producto_id: uuid.UUID,
+    request: Request,
+    db: AsyncSession = Depends(get_db)
+):
+    cookie_name = "__Host-fp_access" if IS_PROD else "fp_access"
+    token = request.cookies.get(cookie_name)
+
+    if not token:
+        raise HTTPException(
+            status_code=401,
+            detail="Sesión no activa"
+        )
+
+    try:
+        token_data = jwt.decode(
+            token,
+            JWT_SECRET,
+            algorithms=[JWT_ALGORITHM]
+        )
+
+        if token_data.get("typ") != "access":
+            raise HTTPException(
+                status_code=401,
+                detail="Token inválido"
+            )
+
+        user_id = uuid.UUID(token_data.get("user_id"))
+
+    except (JWTError, ValueError, TypeError):
+        raise HTTPException(
+            status_code=401,
+            detail="Sesión inválida o expirada"
+        )
+
+    resultado_usuario = await db.execute(
+        select(User).where(
+            User.id == user_id,
+            User.activo.is_(True),
+            User.deleted_at.is_(None)
+        )
+    )
+
+    usuario_actual = resultado_usuario.scalar_one_or_none()
+
+    if not usuario_actual or not usuario_actual.empresa_uuid:
+        raise HTTPException(
+            status_code=403,
+            detail="Usuario sin empresa asignada"
+        )
+
+    resultado_producto = await db.execute(
+        select(Producto).where(
+            Producto.id == producto_id,
+            Producto.empresa_uuid == usuario_actual.empresa_uuid,
+            Producto.deleted_at.is_(None)
+        )
+    )
+
+    producto = resultado_producto.scalar_one_or_none()
+
+    if not producto:
+        raise HTTPException(
+            status_code=404,
+            detail="Producto no encontrado"
+        )
+
+    query = (
+        select(
+            HistorialStock,
+            User.usuario,
+            User.nombre
+        )
+        .outerjoin(
+            User,
+            User.id == HistorialStock.usuario_id
+        )
+        .where(
+            HistorialStock.producto_id == producto_id,
+            HistorialStock.empresa_uuid == usuario_actual.empresa_uuid
+        )
+        .order_by(
+            HistorialStock.created_at.desc()
+        )
+    )
+
+    resultado = await db.execute(query)
+
+    filas = resultado.all()
+
+    historial = []
+
+    for h, usuario, nombre in filas:
+        historial.append({
+            "id": str(h.id),
+            "movimiento_id": str(h.movimiento_id),
+            "operacion_id": (
+                str(h.operacion_id)
+                if h.operacion_id else None
+            ),
+            "producto_id": str(h.producto_id),
+            "tipo_movimiento": h.tipo_movimiento,
+            "cantidad": float(h.cantidad or 0),
+            "stock_antes": float(h.stock_antes or 0),
+            "stock_despues": float(h.stock_despues or 0),
+            "referencia": h.referencia,
+            "usuario_id": (
+                str(h.usuario_id)
+                if h.usuario_id else None
+            ),
+            "usuario": usuario,
+            "nombre": nombre,
+            "created_at": (
+                h.created_at.isoformat()
+                if h.created_at else None
+            )
+        })
+
+    return {
+        "ok": True,
+        "producto_id": str(producto_id),
+        "total": len(historial),
+        "data": historial
+    }
