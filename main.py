@@ -25021,3 +25021,196 @@ async def obtener_historial_stock(
         "total": len(historial),
         "data": historial
     }
+    
+class UnidadMedidaCrearItem(BaseModel):
+    nombre: str
+    plural: str
+    permitir_decimal: bool = False
+
+
+class CrearUnidadesMedidaRequest(BaseModel):
+    unidades: list[UnidadMedidaCrearItem]
+
+
+@app.post("/unidades-medida")
+async def registrar_unidades_medida(
+    payload: CrearUnidadesMedidaRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db)
+):
+    cookie_name = "__Host-fp_access" if IS_PROD else "fp_access"
+    token = request.cookies.get(cookie_name)
+
+    if not token:
+        raise HTTPException(
+            status_code=401,
+            detail="Sesión no activa"
+        )
+
+    try:
+        token_data = jwt.decode(
+            token,
+            JWT_SECRET,
+            algorithms=[JWT_ALGORITHM]
+        )
+
+        if token_data.get("typ") != "access":
+            raise HTTPException(
+                status_code=401,
+                detail="Token inválido"
+            )
+
+        user_id = uuid.UUID(token_data.get("user_id"))
+
+    except (JWTError, ValueError, TypeError):
+        raise HTTPException(
+            status_code=401,
+            detail="Sesión inválida o expirada"
+        )
+
+    resultado_usuario = await db.execute(
+        select(User).where(
+            User.id == user_id,
+            User.activo.is_(True),
+            User.deleted_at.is_(None)
+        )
+    )
+
+    usuario = resultado_usuario.scalar_one_or_none()
+
+    if not usuario or not usuario.empresa_uuid:
+        raise HTTPException(
+            status_code=403,
+            detail="Usuario sin empresa asignada"
+        )
+
+    if not payload.unidades:
+        raise HTTPException(
+            status_code=400,
+            detail="Debes agregar al menos una unidad de medida"
+        )
+
+    eventos = []
+    unidades_registradas = []
+    nombres_procesados = set()
+
+    try:
+        for item in payload.unidades:
+
+            nombre = item.nombre.strip()
+            plural = item.plural.strip()
+
+            if not nombre or not plural:
+                raise HTTPException(
+                    status_code=400,
+                    detail="El nombre y plural de la unidad son obligatorios"
+                )
+
+            nombre_normalizado = nombre.casefold()
+
+            if nombre_normalizado in nombres_procesados:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"La unidad {nombre} está repetida en la solicitud"
+                )
+
+            nombres_procesados.add(nombre_normalizado)
+
+            resultado_unidad = await db.execute(
+                select(UnidadMedida).where(
+                    UnidadMedida.empresa_uuid == usuario.empresa_uuid,
+                    func.lower(UnidadMedida.nombre) == nombre.lower(),
+                    UnidadMedida.deleted_at.is_(None)
+                )
+            )
+
+            unidad_existente = resultado_unidad.scalar_one_or_none()
+
+            if unidad_existente:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"La unidad {nombre} ya está registrada"
+                )
+
+            unidad_id = uuid.uuid4()
+            ahora = datetime.now(timezone.utc)
+
+            unidad = UnidadMedida(
+                id=unidad_id,
+                empresa_uuid=usuario.empresa_uuid,
+                nombre=nombre,
+                plural=plural,
+                permitir_decimal=item.permitir_decimal,
+                version=1,
+                sync_status="synced",
+                created_at=ahora,
+                updated_at=ahora,
+                deleted_at=None
+            )
+
+            db.add(unidad)
+
+            await db.flush()
+
+            evento = {
+                "tipo": "unidad_medida_actualizada",
+                "accion": "crear",
+
+                "empresa_uuid": str(usuario.empresa_uuid),
+                "unidad_id": str(unidad.id),
+
+                "nombre": unidad.nombre,
+                "plural": unidad.plural,
+                "permitir_decimal": unidad.permitir_decimal,
+
+                "version": unidad.version,
+                "sync_status": unidad.sync_status,
+
+                "deleted_at": None,
+
+                "updated_at": unidad.updated_at.isoformat(),
+                "created_at": unidad.created_at.isoformat()
+            }
+
+            eventos.append(evento)
+
+            unidades_registradas.append({
+                "id": str(unidad.id),
+                "nombre": unidad.nombre,
+                "plural": unidad.plural,
+                "permitir_decimal": unidad.permitir_decimal
+            })
+
+        await db.commit()
+
+        for evento in eventos:
+            try:
+                await enviar_evento_empresa(
+                    str(usuario.empresa_uuid),
+                    evento
+                )
+            except Exception:
+                logger.exception(
+                    "ERROR ENVIANDO EVENTO WEBSOCKET DE CREACIÓN DE UNIDAD"
+                )
+
+        return {
+            "ok": True,
+            "total": len(unidades_registradas),
+            "unidades": unidades_registradas
+        }
+
+    except HTTPException:
+        await db.rollback()
+        raise
+
+    except Exception:
+        await db.rollback()
+
+        logger.exception("ERROR REGISTRANDO UNIDADES DE MEDIDA")
+
+        raise HTTPException(
+            status_code=500,
+            detail="No se pudieron registrar las unidades de medida"
+        )
+
