@@ -24894,6 +24894,305 @@ async def registrar_productos(
             detail="No se pudieron registrar los productos"
         )
 
+class ReducirStockRequest(BaseModel):
+    cantidad: Decimal
+    motivo: str = Field(min_length=1, max_length=250)
+    movimiento_id: uuid.UUID
+    
+
+@app.post("/productos/{producto_id}/stock/salida")
+async def registrar_salida_stock(
+    producto_id: uuid.UUID,
+    payload: ReducirStockRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db)
+):
+    cookie_name = "__Host-fp_access" if IS_PROD else "fp_access"
+    token = request.cookies.get(cookie_name)
+
+    if not token:
+        raise HTTPException(
+            status_code=401,
+            detail="Sesión no activa"
+        )
+
+    try:
+        token_data = jwt.decode(
+            token,
+            JWT_SECRET,
+            algorithms=[JWT_ALGORITHM]
+        )
+
+        if token_data.get("typ") != "access":
+            raise HTTPException(
+                status_code=401,
+                detail="Token inválido"
+            )
+
+        user_id = uuid.UUID(token_data.get("user_id"))
+
+    except (JWTError, ValueError, TypeError):
+        raise HTTPException(
+            status_code=401,
+            detail="Sesión inválida o expirada"
+        )
+
+    resultado_usuario = await db.execute(
+        select(User).where(
+            User.id == user_id,
+            User.activo.is_(True),
+            User.deleted_at.is_(None)
+        )
+    )
+
+    usuario = resultado_usuario.scalar_one_or_none()
+
+    if not usuario or not usuario.empresa_uuid:
+        raise HTTPException(
+            status_code=403,
+            detail="Usuario sin empresa asignada"
+        )
+
+    cantidad = Decimal(str(payload.cantidad))
+
+    if not cantidad.is_finite() or cantidad <= 0:
+        raise HTTPException(
+            status_code=400,
+            detail="La cantidad debe ser mayor que cero"
+        )
+
+    if not payload.motivo.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Debes indicar el motivo"
+        )
+
+    try:
+        resultado_producto = await db.execute(
+            select(Producto, UnidadMedida)
+            .join(
+                UnidadMedida,
+                and_(
+                    Producto.unidad_id == UnidadMedida.id,
+                    UnidadMedida.empresa_uuid == usuario.empresa_uuid,
+                    UnidadMedida.deleted_at.is_(None)
+                )
+            )
+            .where(
+                Producto.id == producto_id,
+                Producto.empresa_uuid == usuario.empresa_uuid,
+                Producto.activo.is_(True),
+                Producto.deleted_at.is_(None)
+            )
+            .with_for_update(of=Producto)
+        )
+
+        fila = resultado_producto.first()
+
+        if not fila:
+            raise HTTPException(
+                status_code=404,
+                detail="Producto no encontrado"
+            )
+
+        producto, unidad = fila
+
+        if (
+            not unidad.permitir_decimal
+            and cantidad != cantidad.to_integral_value()
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="La unidad de este producto no permite cantidades decimales"
+            )
+
+        resultado_existente = await db.execute(
+            select(HistorialStock).where(
+                HistorialStock.movimiento_id == payload.movimiento_id,
+                HistorialStock.empresa_uuid == usuario.empresa_uuid
+            )
+        )
+
+        historial_existente = resultado_existente.scalar_one_or_none()
+
+        if historial_existente:
+            if historial_existente.sync_cursor is None:
+                raise ValueError(
+                    "El movimiento ya existe, pero no tiene sync_cursor asignado"
+                )
+
+            await db.rollback()
+
+            return {
+                "ok": True,
+                "duplicado": True,
+                "movimiento_id": str(payload.movimiento_id),
+                "sync_cursor": historial_existente.sync_cursor
+            }
+
+        stock_antes = Decimal(str(producto.stock or 0))
+
+        if stock_antes < cantidad:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Stock insuficiente. "
+                    f"Stock actual: {stock_antes}, "
+                    f"cantidad a reducir: {cantidad}"
+                )
+            )
+
+        resultado_cursor = await db.execute(
+            text("""
+                INSERT INTO empresa_sync_counters (
+                    empresa_uuid,
+                    historial_stock_cursor
+                )
+                VALUES (
+                    :empresa_uuid,
+                    1
+                )
+                ON CONFLICT (empresa_uuid)
+                DO UPDATE SET
+                    historial_stock_cursor =
+                        empresa_sync_counters.historial_stock_cursor + 1
+                RETURNING historial_stock_cursor
+            """),
+            {
+                "empresa_uuid": usuario.empresa_uuid
+            }
+        )
+
+        sync_cursor = resultado_cursor.scalar_one()
+
+        stock_despues = stock_antes - cantidad
+
+        producto.stock = stock_despues
+
+        operacion_id = uuid.uuid4()
+
+        historial = HistorialStock(
+            movimiento_id=payload.movimiento_id,
+            operacion_id=operacion_id,
+            empresa_uuid=usuario.empresa_uuid,
+            producto_id=producto.id,
+            tipo_movimiento="salida",
+            cantidad=-cantidad,
+            stock_antes=stock_antes,
+            stock_despues=stock_despues,
+            referencia=payload.motivo.strip(),
+            usuario_id=usuario.id,
+            sync_cursor=sync_cursor
+        )
+
+        db.add(historial)
+
+        await db.flush()
+
+        evento = {
+            "tipo": "producto_actualizado",
+            "accion": "stock_actualizado",
+
+            "movimiento_id": str(payload.movimiento_id),
+            "operacion_id": str(operacion_id),
+
+            "empresa_uuid": str(producto.empresa_uuid),
+            "producto_id": str(producto.id),
+
+            "cantidad": float(-cantidad),
+            "tipo_movimiento": "salida",
+
+            "stock_antes": float(stock_antes),
+            "stock_despues": float(stock_despues),
+
+            "referencia": payload.motivo.strip(),
+
+            "usuario_id": str(usuario.id),
+
+            "codigo_barras": producto.codigo_barras,
+            "codigo_balanza": producto.codigo_balanza,
+            "codigo_interno": producto.codigo_interno,
+
+            "es_balanza": producto.es_balanza,
+            "nombre": producto.nombre,
+
+            "precio": float(producto.precio or 0),
+            "costo": float(producto.costo or 0),
+
+            "stock": float(stock_despues),
+            "stock_minimo": float(producto.stock_minimo or 0),
+
+            "itbis": float(producto.itbis or 0),
+
+            "unidad_id": (
+                str(producto.unidad_id)
+                if producto.unidad_id
+                else None
+            ),
+
+            "activo": producto.activo,
+            "sync_status": producto.sync_status,
+
+            "deleted_at": (
+                producto.deleted_at.isoformat()
+                if producto.deleted_at
+                else None
+            ),
+
+            "version": producto.version,
+
+            "updated_at": (
+                producto.updated_at.isoformat()
+                if producto.updated_at
+                else None
+            ),
+
+            "created_at": (
+                producto.created_at.isoformat()
+                if producto.created_at
+                else None
+            ),
+
+            "sync_cursor": sync_cursor
+        }
+
+        await db.commit()
+
+        try:
+            await enviar_evento_empresa(
+                str(usuario.empresa_uuid),
+                evento
+            )
+        except Exception:
+            logger.exception(
+                "ERROR ENVIANDO EVENTO WEBSOCKET DE SALIDA DE STOCK"
+            )
+
+        return {
+            "ok": True,
+            "duplicado": False,
+            "movimiento_id": str(payload.movimiento_id),
+            "operacion_id": str(operacion_id),
+            "producto_id": str(producto.id),
+            "cantidad": float(cantidad),
+            "stock_antes": float(stock_antes),
+            "stock_despues": float(stock_despues),
+            "sync_cursor": sync_cursor
+        }
+
+    except HTTPException:
+        await db.rollback()
+        raise
+
+    except Exception:
+        await db.rollback()
+
+        logger.exception("ERROR REGISTRANDO SALIDA DE STOCK")
+
+        raise HTTPException(
+            status_code=500,
+            detail="No se pudo registrar la salida de inventario"
+        )
 
 
 @app.get("/productos/{producto_id}/historial-stock")
