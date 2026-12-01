@@ -20608,16 +20608,34 @@ async def websocket_endpoint(websocket: WebSocket):
 
     async def rechazar(motivo: str):
         logger.warning(
-            "websocket_rejected reason=%s client=%s empresa=%s origin=%s",
+            "websocket_rejected reason=%s client=%s empresa=%s origin=%s "
+            "authorization_present=%s authorization_bearer=%s origin_present=%s",
             motivo,
             client_type,
             empresa_log,
             origin_log,
+            bool(authorization),
+            bearer_token is not None,
+            origin is not None,
         )
         await websocket.close(
             code=1008,
             reason="Autenticación WebSocket rechazada",
         )
+
+    logger.info(
+        "websocket_handshake client=%s empresa=%s authorization_present=%s "
+        "authorization_bearer=%s origin_present=%s",
+        client_type,
+        empresa_log,
+        bool(authorization),
+        bearer_token is not None,
+        origin is not None,
+    )
+
+    if authorization and not bearer_token:
+        await rechazar("authorization_header_invalid")
+        return
 
     if origin is None and not bearer_token:
         await rechazar("origin_missing")
@@ -20627,10 +20645,6 @@ async def websocket_endpoint(websocket: WebSocket):
         not ALLOWED_ORIGINS or origin not in ALLOWED_ORIGINS
     ):
         await rechazar("origin_not_allowed")
-        return
-
-    if authorization and not bearer_token:
-        await rechazar("authorization_header_invalid")
         return
 
     if bearer_token and cookie_token:
