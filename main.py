@@ -25990,3 +25990,188 @@ async def actualizar_producto(
             status_code=500,
             detail="No se pudo actualizar el producto"
         )
+
+
+class EliminarProductoRequest(BaseModel):
+    contraseña: Optional[str] = None
+
+
+
+@app.delete("/productos/{producto_id}")
+async def eliminar_producto(
+    producto_id: uuid.UUID,
+    payload: EliminarProductoRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db)
+):
+    cookie_name = "__Host-fp_access" if IS_PROD else "fp_access"
+    token = request.cookies.get(cookie_name)
+
+    if not token:
+        raise HTTPException(
+            status_code=401,
+            detail="Sesión no activa"
+        )
+
+    try:
+        token_data = jwt.decode(
+            token,
+            JWT_SECRET,
+            algorithms=[JWT_ALGORITHM]
+        )
+
+        if token_data.get("typ") != "access":
+            raise HTTPException(
+                status_code=401,
+                detail="Token inválido"
+            )
+
+        user_id = uuid.UUID(token_data.get("user_id"))
+
+    except (JWTError, ValueError, TypeError):
+        raise HTTPException(
+            status_code=401,
+            detail="Sesión inválida o expirada"
+        )
+
+    resultado_usuario = await db.execute(
+        select(User).where(
+            User.id == user_id,
+            User.activo.is_(True),
+            User.deleted_at.is_(None)
+        )
+    )
+
+    usuario = resultado_usuario.scalar_one_or_none()
+
+    if not usuario or not usuario.empresa_uuid:
+        raise HTTPException(
+            status_code=403,
+            detail="Usuario sin empresa asignada"
+        )
+
+    try:
+
+        # Validar contraseña del usuario
+        if payload.contraseña and payload.contraseña.strip():
+
+            if not verify_password(
+                payload.contraseña,
+                usuario.password
+            ):
+                raise HTTPException(
+                    status_code=401,
+                    detail="Contraseña incorrecta"
+                )
+
+        resultado_producto = await db.execute(
+            select(Producto).where(
+                Producto.id == producto_id,
+                Producto.empresa_uuid == usuario.empresa_uuid
+            ).with_for_update()
+        )
+
+        producto = resultado_producto.scalar_one_or_none()
+
+        if not producto:
+            raise HTTPException(
+                status_code=404,
+                detail="Producto no encontrado"
+            )
+
+        if producto.deleted_at is not None:
+            await db.rollback()
+
+            return {
+                "ok": True,
+                "duplicado": True,
+                "message": "El producto ya estaba eliminado"
+            }
+
+        ahora = datetime.now(timezone.utc)
+
+        siguiente_cursor = await obtener_siguiente_productos_cursor(
+            db,
+            usuario.empresa_uuid
+        )
+
+        producto.deleted_at = ahora
+        producto.activo = False
+        producto.sync_status = "synced"
+        producto.version = (producto.version or 0) + 1
+        producto.sync_cursor = siguiente_cursor
+        producto.updated_at = ahora
+
+        evento = {
+            "tipo": "producto_actualizado",
+            "accion": "eliminar_producto",
+
+            "empresa_uuid": str(producto.empresa_uuid),
+            "producto_id": str(producto.id),
+
+            "codigo_barras": producto.codigo_barras,
+            "codigo_balanza": producto.codigo_balanza,
+            "codigo_interno": producto.codigo_interno,
+
+            "es_balanza": producto.es_balanza,
+            "nombre": producto.nombre,
+
+            "precio": float(producto.precio or 0),
+            "costo": float(producto.costo or 0),
+            "stock": float(producto.stock or 0),
+            "stock_minimo": float(producto.stock_minimo or 0),
+            "itbis": float(producto.itbis or 0),
+
+            "unidad_id": (
+                str(producto.unidad_id)
+                if producto.unidad_id else None
+            ),
+
+            "activo": producto.activo,
+            "sync_status": producto.sync_status,
+            "deleted_at": ahora.isoformat(),
+
+            "version": producto.version,
+            "sync_cursor": producto.sync_cursor,
+
+            "updated_at": ahora.isoformat(),
+
+            "created_at": (
+                producto.created_at.isoformat()
+                if producto.created_at else None
+            )
+        }
+
+        await db.commit()
+
+        try:
+            await enviar_evento_empresa(
+                str(usuario.empresa_uuid),
+                evento
+            )
+        except Exception:
+            logger.exception(
+                "ERROR ENVIANDO EVENTO WEBSOCKET DE ELIMINACIÓN"
+            )
+
+        return {
+            "ok": True,
+            "message": "Producto eliminado correctamente",
+            "producto_id": str(producto.id),
+            "version": producto.version,
+            "sync_cursor": producto.sync_cursor
+        }
+
+    except HTTPException:
+        await db.rollback()
+        raise
+
+    except Exception:
+        await db.rollback()
+
+        logger.exception("ERROR ELIMINANDO PRODUCTO")
+
+        raise HTTPException(
+            status_code=500,
+            detail="No se pudo eliminar el producto"
+        )
