@@ -11,6 +11,7 @@ import json
 import string
 import jwt
 from jose import jwt, JWTError
+from jose.exceptions import ExpiredSignatureError
 import smtplib
 from email.message import EmailMessage
 from lxml import etree as _ecf_lxml
@@ -20596,55 +20597,135 @@ clientes_ws = {}
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
     origin = websocket.headers.get("origin")
-    if ALLOWED_ORIGINS and origin not in ALLOWED_ORIGINS:
-        await websocket.close(code=1008, reason="Origen no permitido")
+    authorization = websocket.headers.get("authorization", "")
+    bearer_match = re.fullmatch(r"Bearer\s+(\S+)", authorization, re.IGNORECASE)
+    bearer_token = bearer_match.group(1) if bearer_match else None
+    cookie_token = websocket.cookies.get(web_access_cookie_name())
+    client_type = "desktop" if bearer_token else "web" if cookie_token else "unknown"
+    requested_empresa = websocket.query_params.get("empresa_uuid", "")
+    origin_log = origin[:200] if origin else "-"
+    empresa_log = requested_empresa[:36] if requested_empresa else "-"
+
+    async def rechazar(motivo: str):
+        logger.warning(
+            "websocket_rejected reason=%s client=%s empresa=%s origin=%s",
+            motivo,
+            client_type,
+            empresa_log,
+            origin_log,
+        )
+        await websocket.close(
+            code=1008,
+            reason="Autenticación WebSocket rechazada",
+        )
+
+    if origin is None and not bearer_token:
+        await rechazar("origin_missing")
         return
 
-    access_token = websocket.cookies.get(web_access_cookie_name())
+    if origin is not None and (
+        not ALLOWED_ORIGINS or origin not in ALLOWED_ORIGINS
+    ):
+        await rechazar("origin_not_allowed")
+        return
+
+    if authorization and not bearer_token:
+        await rechazar("authorization_header_invalid")
+        return
+
+    if bearer_token and cookie_token:
+        await rechazar("ambiguous_credentials")
+        return
+
+    access_token = bearer_token or cookie_token
     if not access_token:
-        await websocket.close(code=1008, reason="Sesión no autenticada")
+        await rechazar("credentials_missing")
         return
 
+    session_id = None
     try:
         claims = jwt.decode(
             access_token,
             JWT_SECRET,
             algorithms=[JWT_ALGORITHM],
         )
-        if claims.get("typ") != "access":
-            raise ValueError("Tipo de token inválido")
+    except ExpiredSignatureError:
+        await rechazar("jwt_expired")
+        return
+    except JWTError:
+        await rechazar("jwt_invalid")
+        return
 
-        session_id = uuid.UUID(str(claims.get("sid", "")))
+    try:
+        if not isinstance(claims, dict):
+            raise TypeError("JWT claims must be an object")
+        if "exp" not in claims:
+            await rechazar("jwt_expiration_missing")
+            return
+
+        if bearer_token:
+            if (
+                claims.get("sid") is not None
+                or claims.get("typ") is not None
+                or not claims.get("usuario")
+            ):
+                await rechazar("desktop_token_type_invalid")
+                return
+        else:
+            if claims.get("typ") != "access":
+                await rechazar("web_token_type_invalid")
+                return
+            session_id = uuid.UUID(str(claims.get("sid", "")))
+
         user_id = uuid.UUID(str(claims.get("user_id", "")))
         token_empresa_uuid = str(
             uuid.UUID(str(claims.get("empresa_uuid", "")))
         )
-        empresa_uuid = str(
-            uuid.UUID(websocket.query_params.get("empresa_uuid", ""))
-        )
-    except (JWTError, KeyError, TypeError, ValueError):
-        await websocket.close(code=1008, reason="Sesión inválida")
+    except (KeyError, TypeError, ValueError):
+        await rechazar("jwt_claims_invalid")
+        return
+
+    try:
+        empresa_uuid = str(uuid.UUID(requested_empresa))
+    except (TypeError, ValueError):
+        await rechazar("company_uuid_invalid")
         return
 
     try:
         async with AsyncSessionLocal() as db:
-            web_session = await db.get(WebSession, session_id)
+            web_session = (
+                await db.get(WebSession, session_id)
+                if session_id is not None
+                else None
+            )
             user = await db.get(User, user_id)
 
+            if session_id is not None:
+                if not web_session or web_session.user_id != user_id:
+                    await rechazar("web_session_missing")
+                    return
+                if web_session.revoked_at is not None:
+                    await rechazar("web_session_revoked")
+                    return
+                if (
+                    web_session.last_activity_at
+                    <= datetime.now(timezone.utc) - WEB_IDLE_TIMEOUT
+                ):
+                    await rechazar("web_session_expired")
+                    return
+
+            if not user or not user.activo or user.deleted_at is not None:
+                await rechazar("user_inactive_or_missing")
+                return
+
             if (
-                not web_session
-                or web_session.user_id != user_id
-                or web_session.revoked_at is not None
-                or web_session.last_activity_at
-                <= datetime.now(timezone.utc) - WEB_IDLE_TIMEOUT
-                or not user
-                or not user.activo
-                or user.deleted_at is not None
-                or not user.empresa_uuid
-                or str(user.empresa_uuid).lower() != empresa_uuid
-                or token_empresa_uuid != empresa_uuid
+                not user.empresa_uuid
+                or str(user.empresa_uuid).lower() != token_empresa_uuid
             ):
-                await websocket.close(code=1008, reason="Sesión o empresa inválida")
+                await rechazar("company_not_authorized")
+                return
+            if token_empresa_uuid != empresa_uuid:
+                await rechazar("company_not_authorized")
                 return
 
         await websocket.accept()
@@ -20653,7 +20734,11 @@ async def websocket_endpoint(websocket: WebSocket):
             clientes_ws[empresa_uuid] = set()
 
         clientes_ws[empresa_uuid].add(websocket)
-        logger.info("WebSocket conectado: empresa=%s", empresa_uuid)
+        logger.info(
+            "websocket_connected client=%s empresa=%s",
+            client_type,
+            empresa_uuid,
+        )
 
         while True:
             mensaje = await asyncio.wait_for(
@@ -20666,32 +20751,83 @@ async def websocket_endpoint(websocket: WebSocket):
                 data = None
 
             async with AsyncSessionLocal() as db:
-                web_session = await db.get(WebSession, session_id)
+                web_session = (
+                    await db.get(WebSession, session_id)
+                    if session_id is not None
+                    else None
+                )
                 user = await db.get(User, user_id)
 
-                sesion_activa = bool(
-                    web_session
-                    and web_session.user_id == user_id
-                    and web_session.revoked_at is None
-                    and web_session.last_activity_at
-                    > datetime.now(timezone.utc) - WEB_IDLE_TIMEOUT
-                    and user
-                    and user.activo
-                    and user.deleted_at is None
-                    and user.empresa_uuid
-                    and str(user.empresa_uuid).lower() == empresa_uuid
-                )
+                motivo_cierre = None
+                if not user or not user.activo or user.deleted_at is not None:
+                    motivo_cierre = "user_inactive_or_missing"
+                elif (
+                    not user.empresa_uuid
+                    or str(user.empresa_uuid).lower() != empresa_uuid
+                ):
+                    motivo_cierre = "company_not_authorized"
+                if session_id is not None:
+                    if not web_session or web_session.user_id != user_id:
+                        motivo_cierre = motivo_cierre or "web_session_missing"
+                    elif web_session.revoked_at is not None:
+                        motivo_cierre = motivo_cierre or "web_session_revoked"
+                    elif (
+                        web_session.last_activity_at
+                        <= datetime.now(timezone.utc) - WEB_IDLE_TIMEOUT
+                    ):
+                        motivo_cierre = motivo_cierre or "web_session_expired"
 
-            if not sesion_activa:
-                await websocket.close(code=1008, reason="Sesión expirada o revocada")
+                    if (
+                        motivo_cierre is None
+                        and isinstance(data, dict)
+                        and data.get("tipo") == "ping"
+                        and web_session.last_activity_at
+                        <= datetime.now(timezone.utc)
+                        - WEB_ACTIVITY_TOUCH_INTERVAL
+                    ):
+                        await db.execute(
+                            update(WebSession)
+                            .where(
+                                WebSession.id == session_id,
+                                WebSession.revoked_at.is_(None),
+                                WebSession.last_activity_at
+                                > datetime.now(timezone.utc) - WEB_IDLE_TIMEOUT,
+                                WebSession.last_activity_at
+                                <= datetime.now(timezone.utc)
+                                - WEB_ACTIVITY_TOUCH_INTERVAL,
+                            )
+                            .values(last_activity_at=datetime.now(timezone.utc))
+                        )
+                        await db.commit()
+
+            if motivo_cierre is not None:
+                logger.warning(
+                    "websocket_closed reason=%s client=%s empresa=%s",
+                    motivo_cierre,
+                    client_type,
+                    empresa_uuid,
+                )
+                await websocket.close(
+                    code=1008,
+                    reason="Sesión expirada o revocada",
+                )
                 break
 
             if isinstance(data, dict) and data.get("tipo") == "ping":
                 await websocket.send_json({"tipo": "pong"})
 
     except WebSocketDisconnect:
-        logger.info("WebSocket desconectado: empresa=%s", empresa_uuid)
+        logger.info(
+            "websocket_disconnected client=%s empresa=%s",
+            client_type,
+            empresa_uuid,
+        )
     except asyncio.TimeoutError:
+        logger.warning(
+            "websocket_closed reason=heartbeat_timeout client=%s empresa=%s",
+            client_type,
+            empresa_uuid,
+        )
         await websocket.close(code=1001, reason="Heartbeat expirado")
     finally:
         clientes_ws.get(empresa_uuid, set()).discard(websocket)
