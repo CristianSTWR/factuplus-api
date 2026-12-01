@@ -25728,3 +25728,216 @@ async def registrar_unidades_medida(
             detail="No se pudieron registrar las unidades de medida"
         )
 
+
+
+
+class ActualizarProductoRequest(BaseModel):
+    nombre: Optional[str] = None
+    codigo_barras: Optional[str] = None
+    codigo_balanza: Optional[str] = None
+    codigo_interno: Optional[str] = None
+    es_balanza: Optional[bool] = None
+    precio: Optional[Decimal] = None
+    costo: Optional[Decimal] = None
+    stock: Optional[Decimal] = None
+    stock_minimo: Optional[Decimal] = None
+    itbis: Optional[Decimal] = None
+    activo: Optional[bool] = None
+    unidad_id: Optional[UUID] = None
+
+
+
+@app.put("/productos/{producto_id}")
+async def actualizar_producto(
+    producto_id: uuid.UUID,
+    payload: ActualizarProductoRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db)
+):
+    cookie_name = "__Host-fp_access" if IS_PROD else "fp_access"
+    token = request.cookies.get(cookie_name)
+
+    if not token:
+        raise HTTPException(
+            status_code=401,
+            detail="Sesión no activa"
+        )
+
+    try:
+        token_data = jwt.decode(
+            token,
+            JWT_SECRET,
+            algorithms=[JWT_ALGORITHM]
+        )
+
+        if token_data.get("typ") != "access":
+            raise HTTPException(
+                status_code=401,
+                detail="Token inválido"
+            )
+
+        user_id = uuid.UUID(token_data.get("user_id"))
+
+    except (JWTError, ValueError, TypeError):
+        raise HTTPException(
+            status_code=401,
+            detail="Sesión inválida o expirada"
+        )
+
+    resultado_usuario = await db.execute(
+        select(User).where(
+            User.id == user_id,
+            User.activo.is_(True),
+            User.deleted_at.is_(None)
+        )
+    )
+
+    usuario = resultado_usuario.scalar_one_or_none()
+
+    if not usuario or not usuario.empresa_uuid:
+        raise HTTPException(
+            status_code=403,
+            detail="Usuario sin empresa asignada"
+        )
+
+    try:
+
+        resultado_producto = await db.execute(
+            select(Producto).where(
+                Producto.id == producto_id,
+                Producto.empresa_uuid == usuario.empresa_uuid,
+                Producto.deleted_at.is_(None)
+            )
+        )
+
+        producto = resultado_producto.scalar_one_or_none()
+
+        if not producto:
+            raise HTTPException(
+                status_code=404,
+                detail="Producto no encontrado"
+            )
+
+        datos = payload.model_dump(
+            exclude_unset=True
+        )
+
+        # Validar nombre
+        if "nombre" in datos:
+            datos["nombre"] = datos["nombre"].strip()
+
+            if not datos["nombre"]:
+                raise HTTPException(
+                    status_code=400,
+                    detail="El nombre del producto es obligatorio"
+                )
+
+        # Validar unidad de medida
+        if datos.get("unidad_id"):
+
+            resultado_unidad = await db.execute(
+                select(UnidadMedida).where(
+                    UnidadMedida.id == datos["unidad_id"],
+                    UnidadMedida.empresa_uuid == usuario.empresa_uuid,
+                    UnidadMedida.deleted_at.is_(None)
+                )
+            )
+
+            unidad = resultado_unidad.scalar_one_or_none()
+
+            if not unidad:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Unidad de medida no válida"
+                )
+
+        campos_permitidos = {
+            "nombre",
+            "codigo_barras",
+            "codigo_balanza",
+            "codigo_interno",
+            "es_balanza",
+            "precio",
+            "costo",
+            "stock",
+            "stock_minimo",
+            "itbis",
+            "activo",
+            "unidad_id"
+        }
+
+        for campo, valor in datos.items():
+
+            if campo in campos_permitidos:
+                setattr(producto, campo, valor)
+
+        ahora = datetime.now(timezone.utc)
+
+        sync_cursor = await obtener_siguiente_productos_cursor(
+            db,
+            usuario.empresa_uuid
+        )
+
+        producto.version = (producto.version or 0) + 1
+        producto.sync_cursor = sync_cursor
+        producto.sync_status = "synced"
+        producto.updated_at = ahora
+
+        evento = {
+            "tipo": "producto_actualizado",
+            "accion": "actualizado",
+            "empresa_uuid": str(usuario.empresa_uuid),
+            "producto_id": str(producto.id),
+            "version": producto.version
+        }
+
+        await db.commit()
+
+        await db.refresh(producto)
+
+        try:
+            await enviar_evento_empresa(
+                str(usuario.empresa_uuid),
+                evento
+            )
+        except Exception:
+            logger.exception(
+                "ERROR ENVIANDO EVENTO WEBSOCKET DE ACTUALIZACIÓN DE PRODUCTO"
+            )
+
+        return {
+            "ok": True,
+            "message": "Producto actualizado correctamente",
+            "producto": {
+                "id": str(producto.id),
+                "nombre": producto.nombre,
+                "codigo_barras": producto.codigo_barras,
+                "codigo_balanza": producto.codigo_balanza,
+                "codigo_interno": producto.codigo_interno,
+                "es_balanza": producto.es_balanza,
+                "precio": producto.precio,
+                "costo": producto.costo,
+                "stock": producto.stock,
+                "stock_minimo": producto.stock_minimo,
+                "itbis": producto.itbis,
+                "activo": producto.activo,
+                "unidad_id": str(producto.unidad_id) if producto.unidad_id else None,
+                "version": producto.version,
+                "sync_cursor": producto.sync_cursor,
+                "updated_at": producto.updated_at.isoformat()
+            }
+        }
+
+    except HTTPException:
+        await db.rollback()
+        raise
+
+    except Exception:
+        await db.rollback()
+
+        logger.exception("ERROR ACTUALIZANDO PRODUCTO")
+
+        raise HTTPException(
+            status_code=500,
+            detail="No se pudo actualizar el producto"
+        )
