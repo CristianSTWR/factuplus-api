@@ -1,6 +1,7 @@
 # main.py (PostgreSQL + SQLAlchemy AsyncSession) — REPARADO
 
 from datetime import datetime, timedelta, timezone, date
+import asyncio
 import logging
 import os
 import secrets
@@ -20594,45 +20595,109 @@ clientes_ws = {}
 
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
-
-    await websocket.accept()
-
-    empresa_uuid = websocket.query_params.get(
-        "empresa_uuid"
-    )
-
-    if not empresa_uuid:
-        await websocket.close(code=1008)
+    origin = websocket.headers.get("origin")
+    if ALLOWED_ORIGINS and origin not in ALLOWED_ORIGINS:
+        await websocket.close(code=1008, reason="Origen no permitido")
         return
 
-    if empresa_uuid not in clientes_ws:
-        clientes_ws[empresa_uuid] = set()
-
-    clientes_ws[empresa_uuid].add(websocket)
-
-    print(
-        f"WebSocket conectado: {empresa_uuid}"
-    )
+    access_token = websocket.cookies.get(web_access_cookie_name())
+    if not access_token:
+        await websocket.close(code=1008, reason="Sesión no autenticada")
+        return
 
     try:
+        claims = jwt.decode(
+            access_token,
+            JWT_SECRET,
+            algorithms=[JWT_ALGORITHM],
+        )
+        if claims.get("typ") != "access":
+            raise ValueError("Tipo de token inválido")
+
+        session_id = uuid.UUID(str(claims.get("sid", "")))
+        user_id = uuid.UUID(str(claims.get("user_id", "")))
+        token_empresa_uuid = str(
+            uuid.UUID(str(claims.get("empresa_uuid", "")))
+        )
+        empresa_uuid = str(
+            uuid.UUID(websocket.query_params.get("empresa_uuid", ""))
+        )
+    except (JWTError, KeyError, TypeError, ValueError):
+        await websocket.close(code=1008, reason="Sesión inválida")
+        return
+
+    try:
+        async with AsyncSessionLocal() as db:
+            web_session = await db.get(WebSession, session_id)
+            user = await db.get(User, user_id)
+
+            if (
+                not web_session
+                or web_session.user_id != user_id
+                or web_session.revoked_at is not None
+                or web_session.last_activity_at
+                <= datetime.now(timezone.utc) - WEB_IDLE_TIMEOUT
+                or not user
+                or not user.activo
+                or user.deleted_at is not None
+                or not user.empresa_uuid
+                or str(user.empresa_uuid).lower() != empresa_uuid
+                or token_empresa_uuid != empresa_uuid
+            ):
+                await websocket.close(code=1008, reason="Sesión o empresa inválida")
+                return
+
+        await websocket.accept()
+
+        if empresa_uuid not in clientes_ws:
+            clientes_ws[empresa_uuid] = set()
+
+        clientes_ws[empresa_uuid].add(websocket)
+        logger.info("WebSocket conectado: empresa=%s", empresa_uuid)
 
         while True:
+            mensaje = await asyncio.wait_for(
+                websocket.receive_text(),
+                timeout=60,
+            )
+            try:
+                data = json.loads(mensaje)
+            except json.JSONDecodeError:
+                data = None
 
-            await websocket.receive_text()
+            async with AsyncSessionLocal() as db:
+                web_session = await db.get(WebSession, session_id)
+                user = await db.get(User, user_id)
+
+                sesion_activa = bool(
+                    web_session
+                    and web_session.user_id == user_id
+                    and web_session.revoked_at is None
+                    and web_session.last_activity_at
+                    > datetime.now(timezone.utc) - WEB_IDLE_TIMEOUT
+                    and user
+                    and user.activo
+                    and user.deleted_at is None
+                    and user.empresa_uuid
+                    and str(user.empresa_uuid).lower() == empresa_uuid
+                )
+
+            if not sesion_activa:
+                await websocket.close(code=1008, reason="Sesión expirada o revocada")
+                break
+
+            if isinstance(data, dict) and data.get("tipo") == "ping":
+                await websocket.send_json({"tipo": "pong"})
 
     except WebSocketDisconnect:
-
-        clientes_ws.get(
-            empresa_uuid,
-            set()
-        ).discard(websocket)
+        logger.info("WebSocket desconectado: empresa=%s", empresa_uuid)
+    except asyncio.TimeoutError:
+        await websocket.close(code=1001, reason="Heartbeat expirado")
+    finally:
+        clientes_ws.get(empresa_uuid, set()).discard(websocket)
 
         if empresa_uuid in clientes_ws and not clientes_ws[empresa_uuid]:
             del clientes_ws[empresa_uuid]
-
-        print(
-            f"WebSocket desconectado: {empresa_uuid}"
-        )
         
 async def enviar_evento(
     empresa_uuid,
