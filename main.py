@@ -25046,6 +25046,13 @@ async def registrar_entrada_stock(
                 str(cantidad),
                 str(payload.movimiento_id),
             )
+            logger.info(
+                "Push de entrada de stock programado: empresa=%s, "
+                "producto=%s, movimiento=%s",
+                usuario.empresa_uuid,
+                producto.id,
+                payload.movimiento_id,
+            )
         else:
             logger.warning(
                 "Notificación Push omitida para movimiento %s: "

@@ -132,6 +132,38 @@ async def enviar_notificacion_entrada_stock(
         return
 
     if not subscriptions:
+        try:
+            async with AsyncSessionLocal() as db:
+                total_activas = await db.scalar(
+                    select(func.count())
+                    .select_from(PushSubscription)
+                    .where(
+                        PushSubscription.empresa_uuid == empresa_uuid,
+                        PushSubscription.activo.is_(True),
+                    )
+                )
+                usuarios_elegibles = await db.scalar(
+                    select(func.count())
+                    .select_from(User)
+                    .where(
+                        User.id.in_(
+                            _usuarios_con_permiso_inventario(empresa_uuid)
+                        )
+                    )
+                )
+            logger.warning(
+                "Push de stock sin destinatarios: empresa=%s, "
+                "suscripciones_activas=%s, usuarios_elegibles=%s",
+                empresa_uuid,
+                total_activas or 0,
+                usuarios_elegibles or 0,
+            )
+        except Exception:
+            logger.exception(
+                "Error obteniendo diagnóstico de destinatarios Push "
+                "para empresa %s",
+                empresa_uuid,
+            )
         return
 
     try:
@@ -158,7 +190,7 @@ async def enviar_notificacion_entrada_stock(
     async def enviar(subscription):
         async with limite_concurrencia:
             try:
-                await asyncio.to_thread(
+                response = await asyncio.to_thread(
                     webpush,
                     subscription_info={
                         "endpoint": subscription["endpoint"],
@@ -172,6 +204,12 @@ async def enviar_notificacion_entrada_stock(
                     vapid_claims={"sub": VAPID_SUBJECT},
                     timeout=10,
                     ttl=3600,
+                )
+                logger.info(
+                    "Push de stock aceptado por el proveedor: "
+                    "suscripción=%s, HTTP %s",
+                    subscription["id"],
+                    getattr(response, "status_code", "desconocido"),
                 )
             except WebPushException as error:
                 status_code = getattr(
