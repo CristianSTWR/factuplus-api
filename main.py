@@ -3567,10 +3567,40 @@ async def sync_batch(
                 eventos_ws.append({
                     "tipo": "venta_actualizada",
                     "accion": "crear_venta" if not exists else "actualizar",
+
                     "empresa_uuid": str(empresa_uuid),
                     "venta_id": str(venta_id),
+
                     "version": venta.version if not exists else exists.version,
-                    "sync_cursor": venta.sync_cursor if not exists else exists.sync_cursor
+                    "sync_cursor": venta.sync_cursor if not exists else exists.sync_cursor,
+
+                    "venta": {
+                        "id": str(venta_id),
+                        "cliente_id": payload.get("cliente_id"),
+                        "atendido_por": payload.get("atendido_por"),
+                        "caja_id": payload.get("caja_id"),
+
+                        "subtotal": payload.get("subtotal", 0),
+                        "itbis": payload.get("itbis", 0),
+                        "total": payload.get("total", 0),
+
+                        "monto_pagado": payload.get("monto_pagado", 0),
+                        "monto_pendiente": payload.get("monto_pendiente", 0),
+                        "cambio": payload.get("cambio", 0),
+
+                        "descuento_tipo": payload.get("descuento_tipo"),
+                        "descuento_porcentaje": payload.get("descuento_porcentaje", 0),
+                        "descuento_monto": payload.get("descuento_monto", 0),
+
+                        "tipo_pago": payload.get("tipo_pago"),
+                        "estado": payload.get("estado"),
+                        "fecha": payload.get("fecha"),
+                        "fecha_vencimiento": payload.get("fecha_vencimiento"),
+                        "observacion": payload.get("observacion")
+                    },
+
+                    "pagos": payload.get("pagos", []),
+                    "detalles": payload.get("detalles", [])
                 })
                 
                 print("Evento enviado")
@@ -26639,3 +26669,163 @@ async def eliminar_producto(
             status_code=500,
             detail="No se pudo eliminar el producto"
         )
+        
+""" VENTAS WEB """
+
+
+@app.get("/ventas")
+async def listar_ventas(
+    request: Request,
+    pagina: int = Query(1, ge=1),
+    por_pagina: int = Query(10, ge=1, le=100),
+    busqueda: str = "",
+    estado: str = "Todos",
+    tipo_pago: str = "Todos",
+    db: AsyncSession = Depends(get_db)
+):
+    try:
+        cookie_name = "__Host-fp_access" if IS_PROD else "fp_access"
+        token = request.cookies.get(cookie_name)
+
+        if not token:
+            raise HTTPException(
+                status_code=401,
+                detail="Sesión no válida"
+            )
+
+        try:
+            payload = jwt.decode(
+                token,
+                JWT_SECRET,
+                algorithms=[JWT_ALGORITHM]
+            )
+        except JWTError:
+            raise HTTPException(
+                status_code=401,
+                detail="Token inválido o expirado"
+            )
+
+        if payload.get("typ") != "access":
+            raise HTTPException(
+                status_code=401,
+                detail="Token no autorizado"
+            )
+
+        user_id = payload.get("user_id")
+
+        if not user_id:
+            raise HTTPException(
+                status_code=401,
+                detail="Usuario no identificado"
+            )
+
+        usuario_actual = await db.scalar(
+            select(User).where(
+                User.id == user_id,
+                User.activo.is_(True)
+            )
+        )
+
+        if not usuario_actual or not usuario_actual.empresa_uuid:
+            raise HTTPException(
+                status_code=401,
+                detail="Usuario no autorizado"
+            )
+
+        filtros = [
+            Venta.empresa_uuid == usuario_actual.empresa_uuid
+        ]
+
+        if estado and estado.lower() != "todos":
+            filtros.append(
+                func.lower(Venta.estado) == estado.lower()
+            )
+
+        if tipo_pago and tipo_pago.lower() != "todos":
+            filtros.append(
+                func.lower(Venta.tipo_pago) == tipo_pago.lower()
+            )
+
+        if busqueda.strip():
+            termino = f"%{busqueda.strip()}%"
+
+            filtros.append(
+                or_(
+                    cast(Venta.id, String).ilike(termino),
+                    Cliente.nombre.ilike(termino),
+                    Venta.tipo_pago.ilike(termino)
+                )
+            )
+
+        consulta = (
+            select(Venta, Cliente.nombre.label("cliente_nombre"))
+            .outerjoin(
+                Cliente,
+                Venta.cliente_id == Cliente.id
+            )
+            .where(*filtros)
+        )
+
+        total = await db.scalar(
+            select(func.count()).select_from(
+                consulta.subquery()
+            )
+        )
+
+        total = total or 0
+
+        total_paginas = max(
+            1,
+            (total + por_pagina - 1) // por_pagina
+        )
+
+        if pagina > total_paginas:
+            pagina = total_paginas
+
+        resultado = await db.execute(
+            consulta
+            .order_by(Venta.fecha.desc())
+            .offset((pagina - 1) * por_pagina)
+            .limit(por_pagina)
+        )
+
+        filas = resultado.all()
+
+        ventas = []
+
+        for venta, cliente_nombre in filas:
+            ventas.append({
+                "id": venta.id,
+                "cliente_nombre": cliente_nombre or "Consumidor Final",
+                "total": float(venta.total or 0),
+                "monto_pagado": float(venta.monto_pagado or 0),
+                "monto_pendiente": float(venta.monto_pendiente or 0),
+                "tipo_pago": venta.tipo_pago,
+                "fecha": venta.fecha.isoformat() if venta.fecha else None,
+                "estado": venta.estado
+            })
+
+        return {
+            "ok": True,
+            "ventas": ventas,
+            "paginacion": {
+                "pagina": pagina,
+                "por_pagina": por_pagina,
+                "total": total,
+                "total_paginas": total_paginas
+            }
+        }
+
+    except HTTPException:
+        raise
+
+
+    except Exception as e:
+        print("ERROR LISTANDO VENTAS:", str(e))
+
+        raise HTTPException(
+            status_code=500,
+            detail="No se pudieron cargar las ventas"
+        )
+
+"""  """
