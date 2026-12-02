@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import re
 from datetime import datetime, timezone
 
 from py_vapid import Vapid01
@@ -19,6 +20,34 @@ from models import (
 )
 
 logger = logging.getLogger("factuplus")
+
+
+def _cargar_clave_vapid(valor: str) -> Vapid01:
+    clave = valor.strip().strip("\"'").strip()
+    clave = (
+        clave.replace("\\r\\n", "\n")
+        .replace("\\n", "\n")
+        .replace("\\r", "\n")
+    ).strip()
+
+    if "-----BEGIN " in clave:
+        coincidencia = re.fullmatch(
+            r"-----BEGIN ([A-Z0-9 ]+)-----\s*(.*?)\s*-----END \1-----",
+            clave,
+            flags=re.DOTALL,
+        )
+        if not coincidencia:
+            raise ValueError("El PEM VAPID está incompleto o mal formado")
+
+        tipo, contenido = coincidencia.groups()
+        pem = (
+            f"-----BEGIN {tipo}-----\n"
+            f"{''.join(contenido.split())}\n"
+            f"-----END {tipo}-----"
+        )
+        return Vapid01.from_pem(pem.encode("ascii"))
+
+    return Vapid01.from_string(clave)
 
 
 def _permisos_de_inventario():
@@ -167,23 +196,28 @@ async def enviar_notificacion_entrada_stock(
         return
 
     try:
-        private_key_pem = VAPID_PRIVATE_KEY.replace("\\n", "\n").encode()
-        vapid = Vapid01.from_pem(private_key_pem)
+        vapid = _cargar_clave_vapid(VAPID_PRIVATE_KEY)
     except Exception:
         logger.exception("VAPID_PRIVATE_KEY no contiene una clave PEM válida")
         return
 
     payload = json.dumps(
-        {
-            "title": "Stock actualizado 📦",
-            "body": (
-                f"Se agregaron {cantidad} unidades de {nombre_producto}."
-            ),
-            "url": f"/inventario?producto={producto_uuid}",
-            "tag": f"stock-{movimiento_id}",
+    {
+        "title": "FactuPlus 📦",
+        "body": (
+            f"Entrada de inventario: {nombre_producto}. "
+            f"Cantidad agregada: {cantidad} unidades."
+        ),
+        "url": f"/inventario?producto={producto_uuid}",
+        "tag": f"stock-{movimiento_id}",
+        "data": {
+            "tipo": "entrada_stock",
+            "producto_uuid": producto_uuid,
+            "movimiento_id": movimiento_id,
         },
-        ensure_ascii=False,
-    )
+    },
+    ensure_ascii=False,
+)
     expiradas = []
     limite_concurrencia = asyncio.Semaphore(20)
 
