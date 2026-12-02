@@ -3827,6 +3827,38 @@ async def sync_batch(
                 db.add(historial)
 
                 await db.flush()
+                
+                if VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY:
+                    background_tasks.add_task(
+                        enviar_notificacion_entrada_stock,
+                        str(empresa_uuid),
+                        str(producto.id),
+                        producto.nombre,
+                        str(cantidad),
+                        str(movimiento_id),
+                    )
+
+                    logger.info(
+                        "Push de entrada de stock programado: empresa=%s, "
+                        "producto=%s, movimiento=%s",
+                        empresa_uuid,
+                        producto.id,
+                        movimiento_id,
+                    )
+                else:
+                    logger.warning(
+                        "Notificación Push omitida para movimiento %s: "
+                        "las claves VAPID no están configuradas",
+                        movimiento_id,
+                    )
+
+                resultados_stock.append({
+                    "id": item.get("id"),
+                    "type": item_type,
+                    "success": True,
+                    "movement_id": str(movimiento_id),
+                    "sync_cursor": sync_cursor
+                })
 
                 resultados_stock.append({
                     "id": item.get("id"),

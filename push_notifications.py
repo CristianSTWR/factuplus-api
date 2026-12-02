@@ -202,22 +202,16 @@ async def enviar_notificacion_entrada_stock(
         return
 
     payload = json.dumps(
-    {
-        "title": "FactuPlus 📦",
-        "body": (
-            f"Entrada de inventario: {nombre_producto}. "
-            f"Cantidad agregada: {cantidad} unidades."
-        ),
-        "url": f"/inventario?producto={producto_uuid}",
-        "tag": f"stock-{movimiento_id}",
-        "data": {
-            "tipo": "entrada_stock",
-            "producto_uuid": producto_uuid,
-            "movimiento_id": movimiento_id,
+        {
+            "title": "Stock actualizado 📦",
+            "body": (
+                f"Se agregaron {cantidad} unidades de {nombre_producto}."
+            ),
+            "url": f"/inventario?producto={producto_uuid}",
+            "tag": f"stock-{movimiento_id}",
         },
-    },
-    ensure_ascii=False,
-)
+        ensure_ascii=False,
+    )
     expiradas = []
     limite_concurrencia = asyncio.Semaphore(20)
 
