@@ -12,7 +12,6 @@ from config import VAPID_PRIVATE_KEY, VAPID_SUBJECT
 from db import AsyncSessionLocal
 from models import (
     Permiso,
-    PreferenciaAlertaInventario,
     PushSubscription,
     Rol,
     RolPermiso,
@@ -116,10 +115,6 @@ async def enviar_notificacion_entrada_stock(
     nombre_producto: str,
     cantidad: str,
     movimiento_id: str,
-    tipo_alerta: str | None = None,
-    stock_actual: str | None = None,
-    stock_minimo: str | None = None,
-    alerta_id: str | None = None,
 ) -> None:
     if not VAPID_PRIVATE_KEY:
         logger.error(
@@ -129,7 +124,7 @@ async def enviar_notificacion_entrada_stock(
 
     try:
         async with AsyncSessionLocal() as db:
-            consulta = (
+            result = await db.execute(
                 select(
                     PushSubscription.id,
                     PushSubscription.endpoint,
@@ -149,24 +144,6 @@ async def enviar_notificacion_entrada_stock(
                     User.id.in_(_usuarios_con_permiso_inventario(empresa_uuid)),
                 )
             )
-            if tipo_alerta in ("stock_bajo", "agotado"):
-                campo_preferencia = (
-                    PreferenciaAlertaInventario.notificar_stock_bajo
-                    if tipo_alerta == "stock_bajo"
-                    else PreferenciaAlertaInventario.notificar_agotado
-                )
-                consulta = (
-                    consulta.join(
-                        PreferenciaAlertaInventario,
-                        and_(
-                            PreferenciaAlertaInventario.usuario_uuid == User.id,
-                            PreferenciaAlertaInventario.empresa_uuid
-                            == empresa_uuid,
-                        ),
-                    )
-                    .where(campo_preferencia.is_(True))
-                )
-            result = await db.execute(consulta)
             subscriptions = [
                 {
                     "id": row.id,
@@ -224,26 +201,14 @@ async def enviar_notificacion_entrada_stock(
         logger.exception("VAPID_PRIVATE_KEY no contiene una clave PEM válida")
         return
 
-    if tipo_alerta == "stock_bajo":
-        titulo = "Stock bajo"
-        cuerpo = (
-            f"{nombre_producto} tiene {stock_actual} unidades "
-            f"(mínimo: {stock_minimo})."
-        )
-    elif tipo_alerta == "agotado":
-        titulo = "Producto agotado"
-        cuerpo = f"{nombre_producto} no tiene unidades disponibles."
-    else:
-        titulo = "Stock actualizado 📦"
-        cuerpo = f"Se agregaron {cantidad} unidades de {nombre_producto}."
-
     payload = json.dumps(
         {
-            "title": titulo,
-            "body": cuerpo,
+            "title": "Stock actualizado 📦",
+            "body": (
+                f"Se agregaron {cantidad} unidades de {nombre_producto}."
+            ),
             "url": f"/inventario?producto={producto_uuid}",
-            "tag": f"alerta-stock-{alerta_id or movimiento_id}",
-            "data": {"alerta_id": alerta_id} if alerta_id else {},
+            "tag": f"stock-{movimiento_id}",
         },
         ensure_ascii=False,
     )
