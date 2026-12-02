@@ -26,6 +26,7 @@ python-dateutil==2.9.0.post0
 python-dotenv==1.2.1
 python-jose==3.5.0
 python-multipart==0.0.29
+pywebpush==2.0.3
 PyYAML==6.0.3
 rsa==4.9.1
 six==1.17.0

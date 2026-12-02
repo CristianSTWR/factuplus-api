@@ -38,7 +38,7 @@ from cryptography.hazmat.primitives.serialization import Encoding as _ecf_encodi
 from dotenv import load_dotenv
 from dateutil.relativedelta import relativedelta
 from sqlalchemy.dialects.postgresql import insert
-from fastapi import FastAPI, Request, Response, Depends, HTTPException, status, Form, Query, WebSocket, UploadFile, File, Cookie, Header
+from fastapi import FastAPI, Request, Response, Depends, HTTPException, status, Form, Query, WebSocket, UploadFile, File, Cookie, Header, BackgroundTasks
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text
@@ -98,6 +98,8 @@ from config import (
     ALLOWED_ORIGINS,
     ALLOWED_HOSTS,
     MAX_BODY_BYTES,
+    VAPID_PUBLIC_KEY,
+    VAPID_PRIVATE_KEY,
     SMTP_HOST,
     SMTP_PORT,
     SMTP_USER,
@@ -114,7 +116,7 @@ from urllib.parse import urlparse, parse_qs
 import httpx
 import re
 # APLICACION
-from models import Planes, PaypalEnv, License, PaypalWebhookEvent, Company, User, WebSession, CajaConfig, CajaMovimiento, Venta, Caja, Producto, UnidadMedida, Rol, RolPermiso, UsuarioRol, MetodoPago, Cliente, Suplidor
+from models import Planes, PaypalEnv, License, PaypalWebhookEvent, Company, User, WebSession, PushSubscription, CajaConfig, CajaMovimiento, Venta, Caja, Producto, UnidadMedida, Rol, RolPermiso, UsuarioRol, MetodoPago, Cliente, Suplidor
 from models import Compra, CompraDetalle, VentaDetalle, Pago, HistorialStock, Devolucion, DevolucionDetalle, Cotizacion, CotizacionDetalle, Descuento, DescuentoCliente, DescuentoCondicion, DescuentoDia, DescuentoProducto
 from models import SecuenciaECF, EcfFirmadorTicket, EcfRecepcionIntento, EcfAcuse, EcfRecibido, EcfCertificado, AuditoriaInventario, AuditoriaInventarioDetalle
 
@@ -122,6 +124,7 @@ from models import SecuenciaECF, EcfFirmadorTicket, EcfRecepcionIntento, EcfAcus
 from models import ListaEspera, EmpresaDispositivo
 
 from db import get_db, AsyncSessionLocal
+from push_notifications import enviar_notificacion_entrada_stock
 
 validate_settings()
 
@@ -24178,6 +24181,159 @@ async def auth_logout(request: Request, response: Response, db: AsyncSession = D
     clear_web_auth_cookies(response)
     return {"ok": True}
 
+class PushSubscriptionKeysRequest(BaseModel):
+    p256dh: str = Field(min_length=1, max_length=255)
+    auth: str = Field(min_length=1, max_length=255)
+
+
+class PushSubscriptionRequest(BaseModel):
+    endpoint: str = Field(min_length=10, max_length=2048)
+    keys: PushSubscriptionKeysRequest
+    dispositivo: str | None = Field(default=None, max_length=255)
+
+
+async def obtener_usuario_web_autenticado(
+    request: Request,
+    db: AsyncSession,
+) -> User:
+    cookie_name = "__Host-fp_access" if IS_PROD else "fp_access"
+    token = request.cookies.get(cookie_name)
+    if not token:
+        raise HTTPException(status_code=401, detail="No hay una sesión activa")
+
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+        if payload.get("typ") != "access":
+            raise HTTPException(status_code=401, detail="Token inválido")
+        usuario_uuid = uuid.UUID(payload.get("user_id"))
+    except (JWTError, ValueError, TypeError):
+        raise HTTPException(
+            status_code=401,
+            detail="Sesión inválida o expirada",
+        )
+
+    result = await db.execute(
+        select(User).where(
+            User.id == usuario_uuid,
+            User.activo.is_(True),
+            User.deleted_at.is_(None),
+        )
+    )
+    usuario = result.scalar_one_or_none()
+    if not usuario or not usuario.empresa_uuid:
+        raise HTTPException(
+            status_code=403,
+            detail="Usuario sin empresa asignada",
+        )
+    return usuario
+
+
+@app.get("/push/vapid-public-key")
+async def obtener_clave_publica_push():
+    if not VAPID_PUBLIC_KEY or not VAPID_PRIVATE_KEY:
+        raise HTTPException(
+            status_code=503,
+            detail="Las notificaciones Push no están configuradas",
+        )
+    return {"public_key": VAPID_PUBLIC_KEY}
+
+
+@app.post("/push/subscriptions")
+async def registrar_suscripcion_push(
+    payload: PushSubscriptionRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    if not VAPID_PUBLIC_KEY or not VAPID_PRIVATE_KEY:
+        raise HTTPException(
+            status_code=503,
+            detail="Las notificaciones Push no están configuradas",
+        )
+
+    endpoint_parseado = urlparse(payload.endpoint)
+    if (
+        endpoint_parseado.scheme != "https"
+        or not endpoint_parseado.netloc
+        or endpoint_parseado.username
+        or endpoint_parseado.password
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="El endpoint Push debe ser una URL HTTPS válida",
+        )
+
+    usuario = await obtener_usuario_web_autenticado(request, db)
+    ahora = datetime.now(timezone.utc)
+    sentencia = insert(PushSubscription).values(
+        empresa_uuid=usuario.empresa_uuid,
+        usuario_uuid=usuario.id,
+        endpoint=payload.endpoint,
+        p256dh=payload.keys.p256dh,
+        auth=payload.keys.auth,
+        activo=True,
+        dispositivo=payload.dispositivo,
+        fecha_creacion=ahora,
+        fecha_actualizacion=ahora,
+    )
+    sentencia = sentencia.on_conflict_do_update(
+        constraint="uq_push_subscriptions_endpoint",
+        set_={
+            "empresa_uuid": usuario.empresa_uuid,
+            "usuario_uuid": usuario.id,
+            "p256dh": payload.keys.p256dh,
+            "auth": payload.keys.auth,
+            "activo": True,
+            "dispositivo": payload.dispositivo,
+            "fecha_actualizacion": ahora,
+        },
+    ).returning(PushSubscription.id)
+
+    suscripcion_id = (await db.execute(sentencia)).scalar_one()
+    await db.commit()
+    return {"ok": True, "id": str(suscripcion_id), "activo": True}
+
+
+@app.get("/push/subscriptions/status")
+async def consultar_estado_suscripcion_push(
+    request: Request,
+    endpoint: str = Query(..., min_length=10, max_length=2048),
+    db: AsyncSession = Depends(get_db),
+):
+    usuario = await obtener_usuario_web_autenticado(request, db)
+    result = await db.execute(
+        select(PushSubscription.activo).where(
+            PushSubscription.endpoint == endpoint,
+            PushSubscription.usuario_uuid == usuario.id,
+            PushSubscription.empresa_uuid == usuario.empresa_uuid,
+        )
+    )
+    activo = result.scalar_one_or_none()
+    return {"ok": True, "activo": bool(activo)}
+
+
+@app.delete("/push/subscriptions/current")
+async def desactivar_suscripcion_push(
+    request: Request,
+    endpoint: str = Query(..., min_length=10, max_length=2048),
+    db: AsyncSession = Depends(get_db),
+):
+    usuario = await obtener_usuario_web_autenticado(request, db)
+    result = await db.execute(
+        update(PushSubscription)
+        .where(
+            PushSubscription.endpoint == endpoint,
+            PushSubscription.usuario_uuid == usuario.id,
+            PushSubscription.empresa_uuid == usuario.empresa_uuid,
+        )
+        .values(
+            activo=False,
+            fecha_actualizacion=datetime.now(timezone.utc),
+        )
+    )
+    await db.commit()
+    return {"ok": True, "activo": False, "actualizada": bool(result.rowcount)}
+
+
 @app.get("/auth/me")
 async def auth_me(
     request: Request,
@@ -24355,6 +24511,72 @@ async def obtener_mi_empresa(
         }
     }
     
+
+@app.get("/productos/{producto_id}")
+async def obtener_producto_por_id(
+    producto_id: uuid.UUID,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    usuario = await obtener_usuario_web_autenticado(request, db)
+    result = await db.execute(
+        select(Producto, UnidadMedida)
+        .join(
+            UnidadMedida,
+            and_(
+                Producto.unidad_id == UnidadMedida.id,
+                UnidadMedida.empresa_uuid == usuario.empresa_uuid,
+                UnidadMedida.deleted_at.is_(None),
+            ),
+        )
+        .where(
+            Producto.id == producto_id,
+            Producto.empresa_uuid == usuario.empresa_uuid,
+            Producto.activo.is_(True),
+            Producto.deleted_at.is_(None),
+        )
+    )
+    fila = result.first()
+    if not fila:
+        raise HTTPException(status_code=404, detail="Producto no encontrado")
+
+    producto, unidad = fila
+    return {
+        "ok": True,
+        "producto": {
+            "id": str(producto.id),
+            "codigo_barras": producto.codigo_barras,
+            "codigo_balanza": producto.codigo_balanza,
+            "codigo_interno": producto.codigo_interno,
+            "es_balanza": producto.es_balanza,
+            "nombre": producto.nombre,
+            "precio": float(producto.precio or 0),
+            "costo": float(producto.costo or 0),
+            "margen": float(producto.margen or 0),
+            "stock": float(producto.stock or 0),
+            "stock_minimo": float(producto.stock_minimo or 0),
+            "itbis": float(producto.itbis or 0),
+            "unidad_id": str(producto.unidad_id),
+            "unidad_nombre": unidad.nombre,
+            "plural": unidad.plural,
+            "unidad_plural": unidad.plural,
+            "permitir_decimal": unidad.permitir_decimal,
+            "activo": producto.activo,
+            "version": producto.version,
+            "sync_cursor": producto.sync_cursor,
+            "created_at": (
+                producto.created_at.isoformat()
+                if producto.created_at
+                else None
+            ),
+            "updated_at": (
+                producto.updated_at.isoformat()
+                if producto.updated_at
+                else None
+            ),
+        },
+    }
+
 
 @app.get("/productos")
 async def obtener_productos(
@@ -24600,6 +24822,7 @@ async def registrar_entrada_stock(
     producto_id: uuid.UUID,
     payload: EntradaStockRequest,
     request: Request,
+    background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db)
 ):
     cookie_name = "__Host-fp_access" if IS_PROD else "fp_access"
@@ -24813,6 +25036,22 @@ async def registrar_entrada_stock(
         }
 
         await db.commit()
+
+        if VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY:
+            background_tasks.add_task(
+                enviar_notificacion_entrada_stock,
+                str(usuario.empresa_uuid),
+                str(producto.id),
+                producto.nombre,
+                str(cantidad),
+                str(payload.movimiento_id),
+            )
+        else:
+            logger.warning(
+                "Notificación Push omitida para movimiento %s: "
+                "las claves VAPID no están configuradas",
+                payload.movimiento_id,
+            )
 
         try:
             await enviar_evento_empresa(

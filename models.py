@@ -564,6 +564,55 @@ class WebSession(Base):
         Index("ix_web_sessions_active_activity", "last_activity_at", "revoked_at"),
     )
     
+class PushSubscription(Base):
+    __tablename__ = "push_subscriptions"
+    __table_args__ = (
+        UniqueConstraint("endpoint", name="uq_push_subscriptions_endpoint"),
+        Index(
+            "ix_push_subscriptions_empresa_usuario_activo",
+            "empresa_uuid",
+            "usuario_uuid",
+            "activo",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid4,
+    )
+    empresa_uuid: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("empresa.uuid", ondelete="CASCADE"),
+        nullable=False,
+    )
+    usuario_uuid: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("usuarios.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    endpoint: Mapped[str] = mapped_column(Text, nullable=False)
+    p256dh: Mapped[str] = mapped_column(Text, nullable=False)
+    auth: Mapped[str] = mapped_column(Text, nullable=False)
+    activo: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default=text("true"),
+    )
+    dispositivo: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    fecha_creacion: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=text("CURRENT_TIMESTAMP"),
+    )
+    fecha_actualizacion: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=text("CURRENT_TIMESTAMP"),
+    )
+
+
 class CajaConfig(Base):
 
     __tablename__ = "cajas_config"

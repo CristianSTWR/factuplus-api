@@ -38,6 +38,11 @@ SMTP_USER = _get("SMTP_USER")
 SMTP_APP_PASSWORD = _get("SMTP_APP_PASSWORD")
 EMAIL_FROM = _get("EMAIL_FROM", SMTP_USER or "")
 
+# Web Push VAPID keys. Keep the private key only in the API environment.
+VAPID_PUBLIC_KEY = _get("VAPID_PUBLIC_KEY")
+VAPID_PRIVATE_KEY = _get("VAPID_PRIVATE_KEY")
+VAPID_SUBJECT = _get("VAPID_SUBJECT", "mailto:soporte@factuplus.com.do")
+
 # CORS / Hosts
 # comma-separated lists
 ALLOWED_ORIGINS = [o.strip() for o in (_get("ALLOWED_ORIGINS", "") or "").split(",") if o.strip()]
@@ -51,6 +56,8 @@ def validate_settings():
         raise RuntimeError("JWT_SECRET no está definido en el entorno")
     if not DATABASE_URL:
         raise RuntimeError("DATABASE_URL no está definida en el entorno")
+    if bool(VAPID_PUBLIC_KEY) != bool(VAPID_PRIVATE_KEY):
+        raise RuntimeError("Define VAPID_PUBLIC_KEY y VAPID_PRIVATE_KEY juntas")
     if IS_PROD:
         # Require these in production to avoid ngrok defaults
         if not PAYPAL_RETURN_URL or not PAYPAL_CANCEL_URL:
