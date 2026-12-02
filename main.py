@@ -116,7 +116,7 @@ from urllib.parse import urlparse, parse_qs
 import httpx
 import re
 # APLICACION
-from models import Planes, PaypalEnv, License, PaypalWebhookEvent, Company, User, WebSession, PushSubscription, CajaConfig, CajaMovimiento, Venta, Caja, Producto, UnidadMedida, Rol, RolPermiso, UsuarioRol, MetodoPago, Cliente, Suplidor
+from models import Planes, PaypalEnv, License, PaypalWebhookEvent, Company, User, WebSession, PushSubscription, PreferenciaAlertaInventario, AlertaInventario, CajaConfig, CajaMovimiento, Venta, Caja, Producto, UnidadMedida, Rol, RolPermiso, UsuarioRol, MetodoPago, Cliente, Suplidor
 from models import Compra, CompraDetalle, VentaDetalle, Pago, HistorialStock, Devolucion, DevolucionDetalle, Cotizacion, CotizacionDetalle, Descuento, DescuentoCliente, DescuentoCondicion, DescuentoDia, DescuentoProducto
 from models import SecuenciaECF, EcfFirmadorTicket, EcfRecepcionIntento, EcfAcuse, EcfRecibido, EcfCertificado, AuditoriaInventario, AuditoriaInventarioDetalle
 
@@ -125,12 +125,44 @@ from models import ListaEspera, EmpresaDispositivo
 
 from db import get_db, AsyncSessionLocal
 from push_notifications import enviar_notificacion_entrada_stock
+from inventory_alerts import (
+    obtener_preferencia_alerta,
+    registrar_alerta_inventario,
+    usuario_puede_ver_inventario,
+)
 
 validate_settings()
 
 # loggings
 logging.basicConfig(level=(logging.INFO if IS_PROD else logging.DEBUG))
 logger = logging.getLogger("factuplus")
+
+
+def programar_push_alerta_inventario(
+    background_tasks: BackgroundTasks,
+    alerta: dict,
+) -> None:
+    if not VAPID_PUBLIC_KEY or not VAPID_PRIVATE_KEY:
+        logger.warning(
+            "Push de alerta de inventario omitido: VAPID no está configurado "
+            "(alerta=%s)",
+            alerta["id"],
+        )
+        return
+
+    background_tasks.add_task(
+        enviar_notificacion_entrada_stock,
+        alerta["empresa_uuid"],
+        alerta["producto_id"],
+        alerta["nombre_producto"],
+        "0",
+        alerta["movimiento_id"],
+        tipo_alerta=alerta["tipo_alerta"],
+        stock_actual=alerta["stock_despues"],
+        stock_minimo=alerta["stock_minimo"],
+        alerta_id=alerta["id"],
+    )
+
 
 # FastAPI (docs off in prod)
 _docs = None if IS_PROD else "/docs"
@@ -2302,7 +2334,7 @@ async def sync_batch(
         
         eventos_ws = []
         resultados_stock = []
-        notificaciones_stock = []
+        alertas_stock = []
 
         requiere_usuario = any(
             item.get("type") not in tipos_inicializacion
@@ -3607,6 +3639,17 @@ async def sync_batch(
 
                 db.add(historial)
 
+                alerta_stock = await registrar_alerta_inventario(
+                    db,
+                    producto,
+                    movimiento_id,
+                    stock_actual,
+                    nuevo_stock,
+                )
+                if alerta_stock:
+                    alertas_stock.append(alerta_stock)
+                    eventos_ws.append(alerta_stock["evento_ws"])
+
                 await db.flush()
                 
                 resultados_stock.append({
@@ -3828,6 +3871,17 @@ async def sync_batch(
 
                 db.add(historial)
 
+                alerta_stock = await registrar_alerta_inventario(
+                    db,
+                    producto,
+                    movimiento_id,
+                    stock_actual,
+                    nuevo_stock,
+                )
+                if alerta_stock:
+                    alertas_stock.append(alerta_stock)
+                    eventos_ws.append(alerta_stock["evento_ws"])
+
                 await db.flush()
 
                 resultados_stock.append({
@@ -3919,14 +3973,6 @@ async def sync_batch(
                     ),
 
                     "sync_cursor": sync_cursor
-                })
-
-                notificaciones_stock.append({
-                    "empresa_uuid": str(producto.empresa_uuid),
-                    "producto_uuid": str(producto.id),
-                    "nombre_producto": producto.nombre,
-                    "cantidad": str(cantidad),
-                    "movimiento_id": str(movimiento_id),
                 })
 
                 print(
@@ -4072,6 +4118,17 @@ async def sync_batch(
                 )
 
                 db.add(historial)
+
+                alerta_stock = await registrar_alerta_inventario(
+                    db,
+                    producto,
+                    movimiento_id,
+                    stock_actual,
+                    nuevo_stock,
+                )
+                if alerta_stock:
+                    alertas_stock.append(alerta_stock)
+                    eventos_ws.append(alerta_stock["evento_ws"])
 
                 await db.flush()
                 
@@ -8184,29 +8241,8 @@ async def sync_batch(
 
         await db.commit()
 
-        for notificacion in notificaciones_stock:
-            if VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY:
-                background_tasks.add_task(
-                    enviar_notificacion_entrada_stock,
-                    notificacion["empresa_uuid"],
-                    notificacion["producto_uuid"],
-                    notificacion["nombre_producto"],
-                    notificacion["cantidad"],
-                    notificacion["movimiento_id"],
-                )
-                logger.info(
-                    "Push de producto_sumarstock programado: "
-                    "empresa=%s, producto=%s, movimiento=%s",
-                    notificacion["empresa_uuid"],
-                    notificacion["producto_uuid"],
-                    notificacion["movimiento_id"],
-                )
-            else:
-                logger.warning(
-                    "Push omitido para producto_sumarstock %s: "
-                    "las claves VAPID no están configuradas",
-                    notificacion["movimiento_id"],
-                )
+        for alerta in alertas_stock:
+            programar_push_alerta_inventario(background_tasks, alerta)
         
         for evento in eventos_ws:
             try:
@@ -24230,6 +24266,11 @@ class PushSubscriptionRequest(BaseModel):
     dispositivo: str | None = Field(default=None, max_length=255)
 
 
+class PreferenciasAlertasInventarioRequest(BaseModel):
+    notificar_stock_bajo: bool
+    notificar_agotado: bool
+
+
 async def obtener_usuario_web_autenticado(
     request: Request,
     db: AsyncSession,
@@ -24370,6 +24411,121 @@ async def desactivar_suscripcion_push(
     )
     await db.commit()
     return {"ok": True, "activo": False, "actualizada": bool(result.rowcount)}
+
+
+@app.get("/notificaciones/inventario")
+async def listar_alertas_inventario(
+    request: Request,
+    limite: int = Query(default=50, ge=1, le=100),
+    desde: int = Query(default=0, ge=0),
+    db: AsyncSession = Depends(get_db),
+):
+    usuario = await obtener_usuario_web_autenticado(request, db)
+    if not await usuario_puede_ver_inventario(
+        db, usuario.id, str(usuario.empresa_uuid)
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="No tienes permisos para ver las alertas de inventario",
+        )
+
+    resultado = await db.execute(
+        select(AlertaInventario)
+        .where(AlertaInventario.empresa_uuid == usuario.empresa_uuid)
+        .order_by(
+            AlertaInventario.creada_at.desc(),
+            AlertaInventario.id.desc(),
+        )
+        .limit(limite)
+        .offset(desde)
+    )
+    return {
+        "ok": True,
+        "alertas": [
+            {
+                "id": str(alerta.id),
+                "producto_id": str(alerta.producto_id),
+                "nombre_producto": alerta.nombre_producto,
+                "movimiento_id": str(alerta.movimiento_id),
+                "tipo_alerta": alerta.estado_nuevo,
+                "estado_anterior": alerta.estado_anterior,
+                "estado_nuevo": alerta.estado_nuevo,
+                "stock_antes": str(alerta.stock_antes),
+                "stock_despues": str(alerta.stock_despues),
+                "stock_minimo": str(alerta.stock_minimo),
+                "creada_at": alerta.creada_at.isoformat(),
+            }
+            for alerta in resultado.scalars().all()
+        ],
+    }
+
+
+@app.get("/notificaciones/inventario/preferencias")
+async def obtener_preferencias_alertas_inventario(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    usuario = await obtener_usuario_web_autenticado(request, db)
+    if not await usuario_puede_ver_inventario(
+        db, usuario.id, str(usuario.empresa_uuid)
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="No tienes permisos para configurar alertas de inventario",
+        )
+
+    preferencias = await obtener_preferencia_alerta(
+        db, usuario.id, str(usuario.empresa_uuid)
+    )
+    return {
+        "ok": True,
+        "notificar_stock_bajo": (
+            preferencias.notificar_stock_bajo if preferencias else False
+        ),
+        "notificar_agotado": (
+            preferencias.notificar_agotado if preferencias else False
+        ),
+    }
+
+
+@app.put("/notificaciones/inventario/preferencias")
+async def actualizar_preferencias_alertas_inventario(
+    payload: PreferenciasAlertasInventarioRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    usuario = await obtener_usuario_web_autenticado(request, db)
+    if not await usuario_puede_ver_inventario(
+        db, usuario.id, str(usuario.empresa_uuid)
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="No tienes permisos para configurar alertas de inventario",
+        )
+
+    ahora = datetime.now(timezone.utc)
+    sentencia = insert(PreferenciaAlertaInventario).values(
+        empresa_uuid=str(usuario.empresa_uuid),
+        usuario_uuid=usuario.id,
+        notificar_stock_bajo=payload.notificar_stock_bajo,
+        notificar_agotado=payload.notificar_agotado,
+        actualizado_at=ahora,
+    )
+    sentencia = sentencia.on_conflict_do_update(
+        constraint="uq_preferencias_alertas_inventario_usuario",
+        set_={
+            "notificar_stock_bajo": payload.notificar_stock_bajo,
+            "notificar_agotado": payload.notificar_agotado,
+            "actualizado_at": ahora,
+        },
+    )
+    await db.execute(sentencia)
+    await db.commit()
+    return {
+        "ok": True,
+        "notificar_stock_bajo": payload.notificar_stock_bajo,
+        "notificar_agotado": payload.notificar_agotado,
+    }
 
 
 @app.get("/auth/me")
@@ -25004,6 +25160,14 @@ async def registrar_entrada_stock(
 
         db.add(historial)
 
+        alerta_stock = await registrar_alerta_inventario(
+            db,
+            producto,
+            payload.movimiento_id,
+            stock_antes,
+            stock_despues,
+        )
+
         await db.flush()
         
         evento = {
@@ -25075,34 +25239,19 @@ async def registrar_entrada_stock(
 
         await db.commit()
 
-        if VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY:
-            background_tasks.add_task(
-                enviar_notificacion_entrada_stock,
-                str(usuario.empresa_uuid),
-                str(producto.id),
-                producto.nombre,
-                str(cantidad),
-                str(payload.movimiento_id),
-            )
-            logger.info(
-                "Push de entrada de stock programado: empresa=%s, "
-                "producto=%s, movimiento=%s",
-                usuario.empresa_uuid,
-                producto.id,
-                payload.movimiento_id,
-            )
-        else:
-            logger.warning(
-                "Notificación Push omitida para movimiento %s: "
-                "las claves VAPID no están configuradas",
-                payload.movimiento_id,
-            )
+        if alerta_stock:
+            programar_push_alerta_inventario(background_tasks, alerta_stock)
 
         try:
             await enviar_evento_empresa(
                 str(usuario.empresa_uuid),
                 evento
             )
+            if alerta_stock:
+                await enviar_evento_empresa(
+                    str(usuario.empresa_uuid),
+                    alerta_stock["evento_ws"],
+                )
         except Exception:
             logger.exception(
                 "ERROR ENVIANDO EVENTO WEBSOCKET DE ENTRADA DE STOCK"
@@ -25448,6 +25597,7 @@ async def registrar_salida_stock(
     producto_id: uuid.UUID,
     payload: ReducirStockRequest,
     request: Request,
+    background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db)
 ):
     cookie_name = "__Host-fp_access" if IS_PROD else "fp_access"
@@ -25630,6 +25780,14 @@ async def registrar_salida_stock(
 
         db.add(historial)
 
+        alerta_stock = await registrar_alerta_inventario(
+            db,
+            producto,
+            payload.movimiento_id,
+            stock_antes,
+            stock_despues,
+        )
+
         await db.flush()
 
         evento = {
@@ -25701,11 +25859,19 @@ async def registrar_salida_stock(
 
         await db.commit()
 
+        if alerta_stock:
+            programar_push_alerta_inventario(background_tasks, alerta_stock)
+
         try:
             await enviar_evento_empresa(
                 str(usuario.empresa_uuid),
                 evento
             )
+            if alerta_stock:
+                await enviar_evento_empresa(
+                    str(usuario.empresa_uuid),
+                    alerta_stock["evento_ws"],
+                )
         except Exception:
             logger.exception(
                 "ERROR ENVIANDO EVENTO WEBSOCKET DE SALIDA DE STOCK"
