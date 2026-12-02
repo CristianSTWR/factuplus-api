@@ -119,6 +119,7 @@ import re
 from models import Planes, PaypalEnv, License, PaypalWebhookEvent, Company, User, WebSession, PushSubscription, CajaConfig, CajaMovimiento, Venta, Caja, Producto, UnidadMedida, Rol, RolPermiso, UsuarioRol, MetodoPago, Cliente, Suplidor
 from models import Compra, CompraDetalle, VentaDetalle, Pago, HistorialStock, Devolucion, DevolucionDetalle, Cotizacion, CotizacionDetalle, Descuento, DescuentoCliente, DescuentoCondicion, DescuentoDia, DescuentoProducto
 from models import SecuenciaECF, EcfFirmadorTicket, EcfRecepcionIntento, EcfAcuse, EcfRecibido, EcfCertificado, AuditoriaInventario, AuditoriaInventarioDetalle
+from models import AlertaStock
 
 # WEB
 from models import ListaEspera, EmpresaDispositivo
@@ -2268,6 +2269,88 @@ def parse_datetime(value):
 
     return dt.astimezone(timezone.utc)
 
+
+def _registrar_alerta_stock(
+    db,
+    producto,
+    stock_antes: Decimal,
+    stock_despues: Decimal,
+    stock_minimo: Decimal | None = None,
+    movimiento_id=None,
+):
+    minimo = (
+        stock_minimo
+        if stock_minimo is not None
+        else Decimal(str(producto.stock_minimo or 0))
+    )
+
+    if stock_despues <= 0:
+        if stock_antes <= 0:
+            return None
+        tipo = "agotado"
+    elif stock_antes > minimo and stock_despues <= minimo:
+        tipo = "stock_bajo"
+    else:
+        return None
+
+    alerta = AlertaStock(
+        id=uuid.uuid4(),
+        empresa_uuid=str(producto.empresa_uuid),
+        producto_id=producto.id,
+        movimiento_id=movimiento_id,
+        tipo=tipo,
+        stock_antes=stock_antes,
+        stock_actual=stock_despues,
+        stock_minimo=minimo,
+    )
+    db.add(alerta)
+
+    return {
+        "id": str(alerta.id),
+        "empresa_uuid": str(producto.empresa_uuid),
+        "producto_id": str(producto.id),
+        "nombre_producto": producto.nombre,
+        "tipo": tipo,
+        "stock_antes": str(stock_antes),
+        "stock_actual": str(stock_despues),
+        "stock_minimo": str(minimo),
+        "movimiento_id": str(movimiento_id) if movimiento_id else None,
+    }
+
+
+async def _notificar_alerta_stock(alerta, background_tasks):
+    if VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY:
+        background_tasks.add_task(
+            enviar_notificacion_entrada_stock,
+            alerta["empresa_uuid"],
+            alerta["producto_id"],
+            alerta["nombre_producto"],
+            alerta["stock_actual"],
+            alerta["id"],
+            alerta["tipo"],
+        )
+    else:
+        logger.warning(
+            "Push de alerta de stock omitido para producto %s: "
+            "las claves VAPID no están configuradas",
+            alerta["producto_id"],
+        )
+
+    try:
+        await enviar_evento_empresa(
+            alerta["empresa_uuid"],
+            {
+                "tipo": "notificacion",
+                "accion": "alerta_stock",
+                "notificacion": alerta,
+            },
+        )
+    except Exception:
+        logger.exception(
+            "ERROR ENVIANDO EVENTO WEBSOCKET DE ALERTA DE STOCK"
+        )
+
+
 @app.post("/sync/batch")
 async def sync_batch(
     items: List[dict],
@@ -2303,6 +2386,7 @@ async def sync_batch(
         eventos_ws = []
         resultados_stock = []
         notificaciones_stock = []
+        alertas_stock = []
 
         requiere_usuario = any(
             item.get("type") not in tipos_inicializacion
@@ -3580,6 +3664,16 @@ async def sync_batch(
                 nuevo_stock = stock_actual + cantidad
 
                 producto.stock = nuevo_stock
+                if cantidad < 0:
+                    alerta_stock = _registrar_alerta_stock(
+                        db,
+                        producto,
+                        stock_actual,
+                        nuevo_stock,
+                        movimiento_id=movimiento_id,
+                    )
+                    if alerta_stock:
+                        alertas_stock.append(alerta_stock)
 
                 tipo_movimiento = (
                     "entrada"
@@ -3800,6 +3894,15 @@ async def sync_batch(
                 nuevo_stock = stock_actual + cantidad
 
                 producto.stock = nuevo_stock
+                alerta_stock = _registrar_alerta_stock(
+                    db,
+                    producto,
+                    stock_actual,
+                    nuevo_stock,
+                    movimiento_id=movimiento_id,
+                )
+                if alerta_stock:
+                    alertas_stock.append(alerta_stock)
 
                 historial = HistorialStock(
                     movimiento_id=movimiento_id,
@@ -5615,12 +5718,24 @@ async def sync_batch(
                     select(Producto).where(
                         Producto.id == producto_id,
                         Producto.empresa_uuid == empresa_uuid
-                    )
+                    ).with_for_update()
                 )
 
                 producto = q.scalar_one_or_none()
 
                 if producto:
+
+                    stock_antes = Decimal(str(producto.stock or 0))
+                    stock_minimo_antes = Decimal(
+                        str(producto.stock_minimo or 0)
+                    )
+                    stock_despues = Decimal(
+                        str(
+                            payload.get("stock")
+                            if payload.get("stock") is not None
+                            else stock_antes
+                        )
+                    )
 
                     sync_cursor = (
                         await obtener_siguiente_productos_cursor(
@@ -5661,14 +5776,11 @@ async def sync_batch(
                         0
                     )
 
-                    producto.stock = payload.get(
-                        "stock",
-                        producto.stock
-                    )
+                    producto.stock = stock_despues
 
-                    producto.stock_minimo = payload.get(
-                        "stock_minimo",
-                        0
+                    stock_minimo_nuevo = payload.get("stock_minimo", 0)
+                    producto.stock_minimo = Decimal(
+                        str(stock_minimo_nuevo)
                     )
 
                     producto.itbis = payload.get(
@@ -5719,6 +5831,16 @@ async def sync_batch(
                         else None
                     )
 
+                    if stock_despues < stock_antes:
+                        alerta_stock = _registrar_alerta_stock(
+                            db,
+                            producto,
+                            stock_antes,
+                            stock_despues,
+                            stock_minimo=stock_minimo_antes,
+                        )
+                        if alerta_stock:
+                            alertas_stock.append(alerta_stock)
                     
                     eventos_ws.append({
                         "tipo": "producto_actualizado",
@@ -8183,6 +8305,9 @@ async def sync_batch(
                     db.add(product) """
 
         await db.commit()
+
+        for alerta in alertas_stock:
+            await _notificar_alerta_stock(alerta, background_tasks)
 
         for notificacion in notificaciones_stock:
             if VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY:
@@ -25448,6 +25573,7 @@ async def registrar_salida_stock(
     producto_id: uuid.UUID,
     payload: ReducirStockRequest,
     request: Request,
+    background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db)
 ):
     cookie_name = "__Host-fp_access" if IS_PROD else "fp_access"
@@ -25611,6 +25737,13 @@ async def registrar_salida_stock(
         stock_despues = stock_antes - cantidad
 
         producto.stock = stock_despues
+        alerta_stock = _registrar_alerta_stock(
+            db,
+            producto,
+            stock_antes,
+            stock_despues,
+            movimiento_id=payload.movimiento_id,
+        )
 
         operacion_id = uuid.uuid4()
 
@@ -25700,6 +25833,9 @@ async def registrar_salida_stock(
         }
 
         await db.commit()
+
+        if alerta_stock:
+            await _notificar_alerta_stock(alerta_stock, background_tasks)
 
         try:
             await enviar_evento_empresa(

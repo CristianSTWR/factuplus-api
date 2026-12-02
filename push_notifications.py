@@ -115,6 +115,7 @@ async def enviar_notificacion_entrada_stock(
     nombre_producto: str,
     cantidad: str,
     movimiento_id: str,
+    tipo_alerta: str = "entrada",
 ) -> None:
     if not VAPID_PRIVATE_KEY:
         logger.error(
@@ -201,12 +202,20 @@ async def enviar_notificacion_entrada_stock(
         logger.exception("VAPID_PRIVATE_KEY no contiene una clave PEM válida")
         return
 
+    if tipo_alerta == "stock_bajo":
+        title = "Stock bajo ⚠️"
+        body = f"{nombre_producto} tiene {cantidad} unidades disponibles."
+    elif tipo_alerta == "agotado":
+        title = "Producto agotado"
+        body = f"{nombre_producto} ya no tiene unidades disponibles."
+    else:
+        title = "Stock actualizado 📦"
+        body = f"Se agregaron {cantidad} unidades de {nombre_producto}."
+
     payload = json.dumps(
         {
-            "title": "Stock actualizado 📦",
-            "body": (
-                f"Se agregaron {cantidad} unidades de {nombre_producto}."
-            ),
+            "title": title,
+            "body": body,
             "url": f"/inventario?producto={producto_uuid}",
             "tag": f"stock-{movimiento_id}",
         },

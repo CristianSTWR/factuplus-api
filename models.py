@@ -613,6 +613,52 @@ class PushSubscription(Base):
     )
 
 
+class AlertaStock(Base):
+    __tablename__ = "alertas_stock"
+    __table_args__ = (
+        UniqueConstraint(
+            "empresa_uuid",
+            "movimiento_id",
+            name="uq_alertas_stock_empresa_movimiento",
+        ),
+        CheckConstraint(
+            "tipo IN ('stock_bajo', 'agotado')",
+            name="ck_alertas_stock_tipo",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid4,
+    )
+    empresa_uuid: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("empresa.uuid", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    producto_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("productos.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    movimiento_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        nullable=True,
+    )
+    tipo: Mapped[str] = mapped_column(String(20), nullable=False)
+    stock_antes: Mapped[Decimal] = mapped_column(Numeric(12, 3), nullable=False)
+    stock_actual: Mapped[Decimal] = mapped_column(Numeric(12, 3), nullable=False)
+    stock_minimo: Mapped[Decimal] = mapped_column(Numeric(12, 3), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+
 class CajaConfig(Base):
 
     __tablename__ = "cajas_config"
