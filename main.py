@@ -26682,6 +26682,13 @@ async def listar_ventas(
     busqueda: str = "",
     estado: str = "Todos",
     tipo_pago: str = "Todos",
+    fecha_desde: datetime | None = None,
+    fecha_hasta: datetime | None = None,
+    solo_resumen: bool = False,
+    resumen_inicio: datetime | None = None,
+    resumen_fin: datetime | None = None,
+    resumen_inicio_anterior: datetime | None = None,
+    resumen_fin_anterior: datetime | None = None,
     db: AsyncSession = Depends(get_db)
 ):
     try:
@@ -26724,6 +26731,12 @@ async def listar_ventas(
             Venta.empresa_uuid == empresa_uuid
         ]
 
+        if fecha_desde is not None:
+            filtros.append(Venta.fecha >= fecha_desde)
+
+        if fecha_hasta is not None:
+            filtros.append(Venta.fecha <= fecha_hasta)
+
         if estado and estado.lower() != "todos":
             filtros.append(
                 func.lower(Venta.estado) == estado.lower()
@@ -26744,6 +26757,82 @@ async def listar_ventas(
                     Venta.tipo_pago.ilike(termino)
                 )
             )
+
+        if solo_resumen:
+            if (
+                resumen_inicio is None
+                or resumen_fin is None
+                or resumen_inicio_anterior is None
+                or resumen_fin_anterior is None
+            ):
+                raise HTTPException(
+                    status_code=422,
+                    detail="Se requieren los rangos actual y anterior para el resumen"
+                )
+
+            rango_actual = and_(
+                Venta.fecha >= resumen_inicio,
+                Venta.fecha <= resumen_fin
+            )
+            rango_anterior = and_(
+                Venta.fecha >= resumen_inicio_anterior,
+                Venta.fecha <= resumen_fin_anterior
+            )
+
+            resultado_resumen = await db.execute(
+                select(
+                    func.coalesce(
+                        func.sum(case((rango_actual, 1), else_=0)),
+                        0
+                    ).label("total"),
+                    func.coalesce(
+                        func.sum(case((rango_anterior, 1), else_=0)),
+                        0
+                    ).label("total_anterior"),
+                    func.coalesce(
+                        func.sum(case((rango_actual, Venta.total), else_=0)),
+                        0
+                    ).label("facturado"),
+                    func.coalesce(
+                        func.sum(case((rango_anterior, Venta.total), else_=0)),
+                        0
+                    ).label("facturado_anterior"),
+                    func.coalesce(
+                        func.sum(case((rango_actual, Venta.monto_pagado), else_=0)),
+                        0
+                    ).label("pagado"),
+                    func.coalesce(
+                        func.sum(case((rango_anterior, Venta.monto_pagado), else_=0)),
+                        0
+                    ).label("pagado_anterior"),
+                    func.coalesce(
+                        func.sum(case((rango_actual, Venta.monto_pendiente), else_=0)),
+                        0
+                    ).label("pendiente"),
+                    func.coalesce(
+                        func.sum(case((rango_anterior, Venta.monto_pendiente), else_=0)),
+                        0
+                    ).label("pendiente_anterior")
+                )
+                .select_from(Venta)
+                .outerjoin(Cliente, Cliente.id == Venta.cliente_id)
+                .where(*filtros)
+            )
+            resumen = resultado_resumen.one()
+
+            return {
+                "ok": True,
+                "resumen": {
+                    "total": int(resumen.total or 0),
+                    "total_anterior": int(resumen.total_anterior or 0),
+                    "facturado": float(resumen.facturado or 0),
+                    "facturado_anterior": float(resumen.facturado_anterior or 0),
+                    "pagado": float(resumen.pagado or 0),
+                    "pagado_anterior": float(resumen.pagado_anterior or 0),
+                    "pendiente": float(resumen.pendiente or 0),
+                    "pendiente_anterior": float(resumen.pendiente_anterior or 0)
+                }
+            }
 
         total = await db.scalar(
             select(func.count(Venta.id))
