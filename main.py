@@ -26673,6 +26673,7 @@ async def eliminar_producto(
 """ VENTAS WEB """
 
 
+
 @app.get("/ventas")
 async def listar_ventas(
     request: Request,
@@ -26688,10 +26689,7 @@ async def listar_ventas(
         token = request.cookies.get(cookie_name)
 
         if not token:
-            raise HTTPException(
-                status_code=401,
-                detail="Sesión no válida"
-            )
+            raise HTTPException(status_code=401, detail="Sesión no válida")
 
         try:
             payload = jwt.decode(
@@ -26700,24 +26698,15 @@ async def listar_ventas(
                 algorithms=[JWT_ALGORITHM]
             )
         except JWTError:
-            raise HTTPException(
-                status_code=401,
-                detail="Token inválido o expirado"
-            )
+            raise HTTPException(status_code=401, detail="Token inválido o expirado")
 
         if payload.get("typ") != "access":
-            raise HTTPException(
-                status_code=401,
-                detail="Token no autorizado"
-            )
+            raise HTTPException(status_code=401, detail="Token no autorizado")
 
         user_id = payload.get("user_id")
 
         if not user_id:
-            raise HTTPException(
-                status_code=401,
-                detail="Usuario no identificado"
-            )
+            raise HTTPException(status_code=401, detail="Usuario no identificado")
 
         usuario_actual = await db.scalar(
             select(User).where(
@@ -26727,13 +26716,12 @@ async def listar_ventas(
         )
 
         if not usuario_actual or not usuario_actual.empresa_uuid:
-            raise HTTPException(
-                status_code=401,
-                detail="Usuario no autorizado"
-            )
+            raise HTTPException(status_code=401, detail="Usuario no autorizado")
+
+        empresa_uuid = usuario_actual.empresa_uuid
 
         filtros = [
-            Venta.empresa_uuid == usuario_actual.empresa_uuid
+            Venta.empresa_uuid == empresa_uuid
         ]
 
         if estado and estado.lower() != "todos":
@@ -26757,19 +26745,14 @@ async def listar_ventas(
                 )
             )
 
-        consulta = (
-            select(Venta, Cliente.nombre.label("cliente_nombre"))
+        total = await db.scalar(
+            select(func.count(Venta.id))
+            .select_from(Venta)
             .outerjoin(
                 Cliente,
-                Venta.cliente_id == Cliente.id
+                Cliente.id == Venta.cliente_id
             )
             .where(*filtros)
-        )
-
-        total = await db.scalar(
-            select(func.count()).select_from(
-                consulta.subquery()
-            )
         )
 
         total = total or 0
@@ -26779,30 +26762,382 @@ async def listar_ventas(
             (total + por_pagina - 1) // por_pagina
         )
 
-        if pagina > total_paginas:
-            pagina = total_paginas
+        pagina = min(pagina, total_paginas)
 
         resultado = await db.execute(
-            consulta
-            .order_by(Venta.fecha.desc())
+            select(
+                Venta,
+                Cliente.nombre.label("cliente_nombre"),
+                CajaConfig.nombre.label("caja_nombre"),
+                User.nombre.label("atendido_por_nombre")
+            )
+            .outerjoin(
+                Cliente,
+                Cliente.id == Venta.cliente_id
+            )
+            .outerjoin(
+                CajaConfig,
+                CajaConfig.id == Venta.caja_id
+            )
+            .outerjoin(
+                User,
+                User.id == Venta.atendido_por
+            )
+            .where(*filtros)
+            .order_by(
+                Venta.fecha.desc(),
+                Venta.id.desc()
+            )
             .offset((pagina - 1) * por_pagina)
             .limit(por_pagina)
         )
 
         filas = resultado.all()
 
+        if not filas:
+            return {
+                "ok": True,
+                "ventas": [],
+                "paginacion": {
+                    "pagina": pagina,
+                    "por_pagina": por_pagina,
+                    "total": total,
+                    "total_paginas": total_paginas
+                }
+            }
+
+        ventas_base = []
+
+        for venta, cliente_nombre, caja_nombre, atendido_por_nombre in filas:
+            ventas_base.append({
+                "venta": venta,
+                "cliente_nombre": cliente_nombre or "Consumidor Final",
+                "caja_nombre": caja_nombre or "Caja no identificada",
+                "atendido_por_nombre": atendido_por_nombre or "Usuario no identificado"
+            })
+
+        venta_ids = [
+            fila["venta"].id
+            for fila in ventas_base
+        ]
+
+        # =========================
+        # PRODUCTOS DE LAS VENTAS
+        # =========================
+
+        resultado_detalles = await db.execute(
+            select(
+                VentaDetalle,
+                Producto.nombre.label("producto_nombre"),
+                Producto.es_balanza,
+                Producto.codigo_interno,
+                UnidadMedida.nombre.label("unidad_nombre"),
+                UnidadMedida.permitir_decimal
+            )
+            .outerjoin(
+                Producto,
+                and_(
+                    Producto.id == VentaDetalle.producto_id,
+                    Producto.empresa_uuid == empresa_uuid
+                )
+            )
+            .outerjoin(
+                UnidadMedida,
+                and_(
+                    UnidadMedida.id == Producto.unidad_id,
+                    UnidadMedida.empresa_uuid == empresa_uuid
+                )
+            )
+            .where(
+                VentaDetalle.empresa_uuid == empresa_uuid,
+                VentaDetalle.venta_id.in_(venta_ids)
+            )
+            .order_by(VentaDetalle.id)
+        )
+
+        detalles = resultado_detalles.all()
+
+        detalle_ids = [
+            detalle.id
+            for detalle, *_ in detalles
+        ]
+
+        # =========================
+        # DEVOLUCIONES COMPLETADAS
+        # =========================
+
+        resultado_devoluciones = await db.execute(
+            select(Devolucion)
+            .where(
+                Devolucion.empresa_uuid == empresa_uuid,
+                Devolucion.venta_id.in_(venta_ids),
+                Devolucion.estado == "completada"
+            )
+            .order_by(Devolucion.fecha.desc())
+        )
+
+        devoluciones = resultado_devoluciones.scalars().all()
+
+        devolucion_ids = [
+            devolucion.id
+            for devolucion in devoluciones
+        ]
+
+        resultado_devolucion_detalles = await db.execute(
+            select(DevolucionDetalle)
+            .where(
+                DevolucionDetalle.empresa_uuid == empresa_uuid,
+                DevolucionDetalle.devolucion_id.in_(devolucion_ids)
+            )
+            .order_by(DevolucionDetalle.id)
+        ) if devolucion_ids else None
+
+        devolucion_detalles = (
+            resultado_devolucion_detalles.scalars().all()
+            if resultado_devolucion_detalles
+            else []
+        )
+
+        # =========================
+        # PAGOS
+        # =========================
+
+        resultado_pagos = await db.execute(
+            select(
+                Pago,
+                MetodoPago.nombre.label("metodo_pago_nombre")
+            )
+            .outerjoin(
+                MetodoPago,
+                and_(
+                    MetodoPago.id == Pago.metodo_pago_id,
+                    MetodoPago.empresa_uuid == empresa_uuid
+                )
+            )
+            .where(
+                Pago.empresa_uuid == empresa_uuid,
+                Pago.venta_id.in_(venta_ids)
+            )
+            .order_by(Pago.id)
+        )
+
+        pagos = resultado_pagos.all()
+
+        # =========================
+        # AGRUPAR INFORMACION
+        # =========================
+
+        devoluciones_por_venta = {}
+        devoluciones_por_detalle = {}
+        detalles_por_devolucion = {}
+        detalles_por_venta = {}
+        pagos_por_venta = {}
+
+        for devolucion in devoluciones:
+            devoluciones_por_venta.setdefault(
+                devolucion.venta_id, []
+            ).append(devolucion)
+
+        for detalle in devolucion_detalles:
+            detalles_por_devolucion.setdefault(
+                detalle.devolucion_id, []
+            ).append(detalle)
+
+            devoluciones_por_detalle.setdefault(
+                detalle.venta_detalle_id, []
+            ).append(detalle)
+
+        for detalle, *_ in detalles:
+            detalles_por_venta.setdefault(
+                detalle.venta_id, []
+            ).append(detalle)
+
+        for pago, metodo_nombre in pagos:
+            pagos_por_venta.setdefault(
+                pago.venta_id, []
+            ).append((pago, metodo_nombre or ""))
+
+        # =========================
+        # SERIALIZAR DEVOLUCIONES
+        # =========================
+
+        def serializar_detalle_devolucion(dd):
+            return {
+                "id": str(dd.id),
+                "venta_detalle_id": str(dd.venta_detalle_id),
+                "producto_id": str(dd.producto_id),
+                "cantidad": float(dd.cantidad or 0),
+                "precio_unitario": float(dd.precio_unitario or 0),
+                "subtotal": float(dd.subtotal or 0),
+                "itbis": float(dd.itbis or 0),
+                "total": float(dd.total or 0)
+            }
+
+        def serializar_devolucion(d):
+            return {
+                "id": str(d.id),
+                "venta_id": str(d.venta_id),
+                "cliente_id": str(d.cliente_id) if d.cliente_id else None,
+                "caja": str(d.caja) if d.caja else None,
+                "ncf": d.ncf,
+                "ncf_modificado": d.ncf_modificado,
+                "fecha": d.fecha.isoformat() if d.fecha else None,
+                "tipo": d.tipo,
+                "subtotal": float(d.subtotal or 0),
+                "itbis": float(d.itbis or 0),
+                "total": float(d.total or 0),
+                "motivo": d.motivo,
+                "estado": d.estado,
+                "usuario_id": str(d.usuario_id) if d.usuario_id else None,
+                "detalles": [
+                    serializar_detalle_devolucion(dd)
+                    for dd in detalles_por_devolucion.get(d.id, [])
+                ]
+            }
+
+        # =========================
+        # CONSTRUIR VENTAS
+        # =========================
+
         ventas = []
 
-        for venta, cliente_nombre in filas:
+        for fila in ventas_base:
+            v = fila["venta"]
+
+            devoluciones_venta = devoluciones_por_venta.get(
+                v.id, []
+            )
+
+            total_devuelto = sum(
+                float(d.total or 0)
+                for d in devoluciones_venta
+            )
+
+            tiene_devolucion = len(devoluciones_venta) > 0
+
+            estado_venta = (
+                "devuelta"
+                if tiene_devolucion and total_devuelto >= float(v.total or 0) - 0.01
+                else v.estado
+            )
+
+            productos = []
+
+            for (
+                vd,
+                producto_nombre,
+                es_balanza,
+                codigo_interno,
+                unidad_nombre,
+                permitir_decimal
+            ) in detalles:
+                if vd.venta_id != v.id:
+                    continue
+
+                devoluciones_producto = devoluciones_por_detalle.get(
+                    vd.id, []
+                )
+
+                cantidad_devuelta = sum(
+                    float(dd.cantidad or 0)
+                    for dd in devoluciones_producto
+                )
+
+                productos.append({
+                    "id": str(vd.id),
+                    "producto_id": str(vd.producto_id),
+                    "cantidad": float(vd.cantidad or 0),
+                    "precio_unitario": float(vd.precio_unitario or 0),
+                    "descuento_tipo": vd.descuento_tipo,
+                    "descuento_porcentaje": float(vd.descuento_porcentaje or 0),
+                    "descuento_monto": float(vd.descuento_monto or 0),
+                    "descuentos_promocionales": vd.descuentos_promocionales,
+                    "subtotal": float(vd.subtotal or 0),
+                    "itbis": float(vd.itbis or 0),
+                    "total": float(vd.total or 0),
+                    "producto_nombre": producto_nombre or "",
+                    "es_balanza": bool(es_balanza),
+                    "permitir_decimal": bool(permitir_decimal),
+                    "unidad_nombre": unidad_nombre or "",
+                    "codigo": codigo_interno or "",
+                    "cantidad_devuelta": cantidad_devuelta,
+                    "cantidad_disponible_devolver": max(
+                        0,
+                        float(vd.cantidad or 0) - cantidad_devuelta
+                    ),
+                    "cantidad_devoluciones": len(devoluciones_producto),
+                    "tiene_devolucion": len(devoluciones_producto) > 0,
+                    "devoluciones": [
+                        {
+                            "id": str(dd.id),
+                            "devolucion_id": str(dd.devolucion_id),
+                            "cantidad": float(dd.cantidad or 0),
+                            "precio_unitario": float(dd.precio_unitario or 0),
+                            "subtotal": float(dd.subtotal or 0),
+                            "itbis": float(dd.itbis or 0),
+                            "total": float(dd.total or 0),
+                            "fecha": d.fecha.isoformat() if d.fecha else None,
+                            "tipo": d.tipo,
+                            "motivo": d.motivo,
+                            "estado": d.estado,
+                            "usuario_id": str(d.usuario_id) if d.usuario_id else None
+                        }
+                        for dd in devoluciones_producto
+                        for d in devoluciones_venta
+                        if d.id == dd.devolucion_id
+                    ]
+                })
+
+            pagos_venta = [
+                {
+                    "id": str(p.id),
+                    "metodo_pago_id": str(p.metodo_pago_id) if p.metodo_pago_id else None,
+                    "metodo_pago_nombre": metodo_nombre,
+                    "monto": float(p.monto or 0),
+                    "referencia": p.referencia,
+                    "autorizacion": p.autorizacion,
+                    "ultimos_4": p.ultimos_4,
+                    "banco": p.banco,
+                    "observacion": p.observacion,
+                    "estado": p.estado,
+                    "fecha": p.fecha.isoformat() if p.fecha else None
+                }
+                for p, metodo_nombre in pagos_por_venta.get(v.id, [])
+            ]
+
             ventas.append({
-                "id": venta.id,
-                "cliente_nombre": cliente_nombre or "Consumidor Final",
-                "total": float(venta.total or 0),
-                "monto_pagado": float(venta.monto_pagado or 0),
-                "monto_pendiente": float(venta.monto_pendiente or 0),
-                "tipo_pago": venta.tipo_pago,
-                "fecha": venta.fecha.isoformat() if venta.fecha else None,
-                "estado": venta.estado
+                "id": str(v.id),
+                "cliente_id": str(v.cliente_id) if v.cliente_id else None,
+                "cliente_nombre": fila["cliente_nombre"],
+                "caja_id": str(v.caja_id) if v.caja_id else None,
+                "caja_nombre": fila["caja_nombre"],
+                "atendido_por": str(v.atendido_por) if v.atendido_por else None,
+                "atendido_por_nombre": fila["atendido_por_nombre"],
+                "subtotal": float(v.subtotal or 0),
+                "itbis": float(v.itbis or 0),
+                "total": float(v.total or 0),
+                "descuento_tipo": v.descuento_tipo,
+                "descuento_porcentaje": float(v.descuento_porcentaje or 0),
+                "descuento_monto": float(v.descuento_monto or 0),
+                "monto_pagado": float(v.monto_pagado or 0),
+                "monto_pendiente": float(v.monto_pendiente or 0),
+                "tipo_pago": v.tipo_pago,
+                "condicion_pago": getattr(v, "condicion_pago", None),
+                "fecha": v.fecha.isoformat() if v.fecha else None,
+                "fecha_vencimiento": v.fecha_vencimiento.isoformat() if v.fecha_vencimiento else None,
+                "estado": estado_venta,
+                "cambio": float(v.cambio or 0),
+                "motivo_anulacion": v.motivo_anulacion,
+                "observacion": v.observacion,
+                "created_at": v.created_at.isoformat() if v.created_at else None,
+                "productos": productos,
+                "pagos": pagos_venta,
+                "devoluciones": [
+                    serializar_devolucion(d)
+                    for d in devoluciones_venta
+                ],
+                "cantidad_devoluciones": len(devoluciones_venta),
+                "tiene_devolucion": tiene_devolucion
             })
 
         return {
@@ -26819,9 +27154,8 @@ async def listar_ventas(
     except HTTPException:
         raise
 
-
     except Exception as e:
-        print("ERROR LISTANDO VENTAS:", str(e))
+        logger.exception("ERROR LISTANDO VENTAS")
 
         raise HTTPException(
             status_code=500,
