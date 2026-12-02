@@ -2311,9 +2311,9 @@ def _registrar_alerta_stock(
         "producto_id": str(producto.id),
         "nombre_producto": producto.nombre,
         "tipo": tipo,
-        "stock_antes": str(stock_antes),
-        "stock_actual": str(stock_despues),
-        "stock_minimo": str(minimo),
+        "stock_antes": format(stock_antes.normalize(), "f"),
+        "stock_actual": format(stock_despues.normalize(), "f"),
+        "stock_minimo": format(minimo.normalize(), "f"),
         "movimiento_id": str(movimiento_id) if movimiento_id else None,
     }
 
@@ -4024,14 +4024,14 @@ async def sync_batch(
                     "sync_cursor": sync_cursor
                 })
 
-                notificaciones_stock.append({
+                """ notificaciones_stock.append({
                     "empresa_uuid": str(producto.empresa_uuid),
                     "producto_uuid": str(producto.id),
                     "nombre_producto": producto.nombre,
                     "cantidad": str(cantidad),
                     "movimiento_id": str(movimiento_id),
                 })
-
+                """
                 print(
                     "PRODUCTO SUMAR STOCK SINCRONIZADO:",
                     {
