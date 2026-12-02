@@ -118,6 +118,7 @@ import re
 # APLICACION
 from models import Planes, PaypalEnv, License, PaypalWebhookEvent, Company, User, WebSession, PushSubscription, CajaConfig, CajaMovimiento, Venta, Caja, Producto, UnidadMedida, Rol, RolPermiso, UsuarioRol, MetodoPago, Cliente, Suplidor
 from models import Compra, CompraDetalle, VentaDetalle, Pago, HistorialStock, Devolucion, DevolucionDetalle, Cotizacion, CotizacionDetalle, Descuento, DescuentoCliente, DescuentoCondicion, DescuentoDia, DescuentoProducto
+from models import PushNotification
 from models import SecuenciaECF, EcfFirmadorTicket, EcfRecepcionIntento, EcfAcuse, EcfRecibido, EcfCertificado, AuditoriaInventario, AuditoriaInventarioDetalle
 from models import AlertaStock
 
@@ -24525,6 +24526,110 @@ async def desactivar_suscripcion_push(
     )
     await db.commit()
     return {"ok": True, "activo": False, "actualizada": bool(result.rowcount)}
+
+
+async def contar_notificaciones_push_pendientes(
+    db: AsyncSession,
+    usuario: User,
+) -> int:
+    cantidad = await db.scalar(
+        select(func.count(PushNotification.id)).where(
+            PushNotification.empresa_uuid == usuario.empresa_uuid,
+            PushNotification.usuario_uuid == usuario.id,
+            PushNotification.leida_en.is_(None),
+        )
+    )
+    return int(cantidad or 0)
+
+
+@app.get("/push/notifications/unread-count")
+async def obtener_conteo_notificaciones_push(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    usuario = await obtener_usuario_web_autenticado(request, db)
+    pendientes = await contar_notificaciones_push_pendientes(db, usuario)
+    return {"ok": True, "pendientes": pendientes}
+
+
+@app.get("/push/notifications/pending")
+async def obtener_notificaciones_push_pendientes(
+    request: Request,
+    limite: int = Query(50, ge=1, le=100),
+    db: AsyncSession = Depends(get_db),
+):
+    usuario = await obtener_usuario_web_autenticado(request, db)
+    pendientes = await contar_notificaciones_push_pendientes(db, usuario)
+    resultado = await db.execute(
+        select(PushNotification)
+        .where(
+            PushNotification.empresa_uuid == usuario.empresa_uuid,
+            PushNotification.usuario_uuid == usuario.id,
+            PushNotification.leida_en.is_(None),
+        )
+        .order_by(
+            PushNotification.fecha_creacion.desc(),
+            PushNotification.id.desc(),
+        )
+        .limit(limite)
+    )
+
+    return {
+        "ok": True,
+        "pendientes": pendientes,
+        "notificaciones": [
+            {
+                "id": str(notificacion.id),
+                "titulo": notificacion.titulo,
+                "cuerpo": notificacion.cuerpo,
+                "url": notificacion.url,
+                "fecha_creacion": notificacion.fecha_creacion.isoformat(),
+            }
+            for notificacion in resultado.scalars().all()
+        ],
+    }
+
+
+@app.post("/push/notifications/{notification_id}/read")
+async def marcar_notificacion_push_leida(
+    notification_id: uuid.UUID,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    usuario = await obtener_usuario_web_autenticado(request, db)
+    await db.execute(
+        update(PushNotification)
+        .where(
+            PushNotification.id == notification_id,
+            PushNotification.empresa_uuid == usuario.empresa_uuid,
+            PushNotification.usuario_uuid == usuario.id,
+            PushNotification.leida_en.is_(None),
+        )
+        .values(leida_en=datetime.now(timezone.utc))
+    )
+    await db.commit()
+    pendientes = await contar_notificaciones_push_pendientes(db, usuario)
+    return {"ok": True, "pendientes": pendientes}
+
+
+@app.post("/push/notifications/read-all")
+async def marcar_todas_notificaciones_push_leidas(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    usuario = await obtener_usuario_web_autenticado(request, db)
+    await db.execute(
+        update(PushNotification)
+        .where(
+            PushNotification.empresa_uuid == usuario.empresa_uuid,
+            PushNotification.usuario_uuid == usuario.id,
+            PushNotification.leida_en.is_(None),
+        )
+        .values(leida_en=datetime.now(timezone.utc))
+    )
+    await db.commit()
+    pendientes = await contar_notificaciones_push_pendientes(db, usuario)
+    return {"ok": True, "pendientes": pendientes}
 
 
 @app.get("/auth/me")

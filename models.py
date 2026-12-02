@@ -613,6 +613,54 @@ class PushSubscription(Base):
     )
 
 
+class PushNotification(Base):
+    __tablename__ = "push_notifications"
+    __table_args__ = (
+        UniqueConstraint(
+            "empresa_uuid",
+            "usuario_uuid",
+            "evento_key",
+            name="uq_push_notifications_evento_usuario",
+        ),
+        Index(
+            "ix_push_notifications_usuario_pendientes",
+            "empresa_uuid",
+            "usuario_uuid",
+            "leida_en",
+            "fecha_creacion",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid4,
+    )
+    empresa_uuid: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("empresa.uuid", ondelete="CASCADE"),
+        nullable=False,
+    )
+    usuario_uuid: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("usuarios.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    evento_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    titulo: Mapped[str] = mapped_column(String(160), nullable=False)
+    cuerpo: Mapped[str] = mapped_column(Text, nullable=False)
+    url: Mapped[str] = mapped_column(Text, nullable=False)
+    leida_en: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    fecha_creacion: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=text("CURRENT_TIMESTAMP"),
+    )
+
+
 class AlertaStock(Base):
     __tablename__ = "alertas_stock"
     __table_args__ = (

@@ -7,11 +7,13 @@ from datetime import datetime, timezone
 from py_vapid import Vapid01
 from pywebpush import WebPushException, webpush
 from sqlalchemy import String, and_, cast, exists, func, or_, select, update
+from sqlalchemy.dialects.postgresql import insert
 
 from config import VAPID_PRIVATE_KEY, VAPID_SUBJECT
 from db import AsyncSessionLocal
 from models import (
     Permiso,
+    PushNotification,
     PushSubscription,
     Rol,
     RolPermiso,
@@ -131,6 +133,7 @@ async def enviar_notificacion_entrada_stock(
                     PushSubscription.endpoint,
                     PushSubscription.p256dh,
                     PushSubscription.auth,
+                    PushSubscription.usuario_uuid,
                 )
                 .join(
                     User,
@@ -151,6 +154,7 @@ async def enviar_notificacion_entrada_stock(
                     "endpoint": row.endpoint,
                     "p256dh": row.p256dh,
                     "auth": row.auth,
+                    "usuario_uuid": row.usuario_uuid,
                 }
                 for row in result.all()
             ]
@@ -212,21 +216,94 @@ async def enviar_notificacion_entrada_stock(
         title = "Stock actualizado 📦"
         body = f"Se agregaron {cantidad} unidades de {nombre_producto}."
 
-    payload = json.dumps(
-        {
-            "title": title,
-            "body": body,
-            "url": f"/inventario?producto={producto_uuid}",
-            "tag": f"stock-{movimiento_id}",
-        },
-        ensure_ascii=False,
-    )
+    url = f"/inventario?producto={producto_uuid}"
+    evento_key = f"stock:{tipo_alerta}:{movimiento_id}"
+    usuario_ids = list({subscription["usuario_uuid"] for subscription in subscriptions})
+
+    try:
+        async with AsyncSessionLocal() as db:
+            await db.execute(
+                insert(PushNotification)
+                .values(
+                    [
+                        {
+                            "empresa_uuid": empresa_uuid,
+                            "usuario_uuid": usuario_uuid,
+                            "evento_key": evento_key,
+                            "titulo": title,
+                            "cuerpo": body,
+                            "url": url,
+                        }
+                        for usuario_uuid in usuario_ids
+                    ]
+                )
+                .on_conflict_do_nothing(
+                    constraint="uq_push_notifications_evento_usuario"
+                )
+            )
+            await db.commit()
+
+            resultado_notificaciones = await db.execute(
+                select(
+                    PushNotification.usuario_uuid,
+                    PushNotification.id,
+                ).where(
+                    PushNotification.empresa_uuid == empresa_uuid,
+                    PushNotification.usuario_uuid.in_(usuario_ids),
+                    PushNotification.evento_key == evento_key,
+                )
+            )
+            notificacion_por_usuario = {
+                row.usuario_uuid: row.id
+                for row in resultado_notificaciones.all()
+            }
+
+            resultado_pendientes = await db.execute(
+                select(
+                    PushNotification.usuario_uuid,
+                    func.count(PushNotification.id).label("pendientes"),
+                )
+                .where(
+                    PushNotification.empresa_uuid == empresa_uuid,
+                    PushNotification.usuario_uuid.in_(usuario_ids),
+                    PushNotification.leida_en.is_(None),
+                )
+                .group_by(PushNotification.usuario_uuid)
+            )
+            pendientes_por_usuario = {
+                row.usuario_uuid: int(row.pendientes)
+                for row in resultado_pendientes.all()
+            }
+    except Exception:
+        logger.exception(
+            "Error persistiendo notificaciones Push para empresa %s",
+            empresa_uuid,
+        )
+        return
+
     expiradas = []
     limite_concurrencia = asyncio.Semaphore(20)
 
     async def enviar(subscription):
         async with limite_concurrencia:
             try:
+                usuario_uuid = subscription["usuario_uuid"]
+                payload = json.dumps(
+                    {
+                        "title": title,
+                        "body": body,
+                        "url": url,
+                        "tag": f"stock-{movimiento_id}",
+                        "notificationId": str(
+                            notificacion_por_usuario[usuario_uuid]
+                        ),
+                        "pendingCount": pendientes_por_usuario.get(
+                            usuario_uuid,
+                            0,
+                        ),
+                    },
+                    ensure_ascii=False,
+                )
                 response = await asyncio.to_thread(
                     webpush,
                     subscription_info={
