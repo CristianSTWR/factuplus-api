@@ -24785,6 +24785,14 @@ async def obtener_mi_empresa(
     )
 
     empresa = resultado_empresa.scalar_one_or_none()
+    resultado_metodos = await db.execute(
+        select(MetodoPago).where(
+            MetodoPago.empresa_uuid == usuario.empresa_uuid,
+            MetodoPago.activo.is_(True)
+        )
+    )
+
+    metodos_pago = resultado_metodos.scalars().all()
 
     if not empresa:
         raise HTTPException(
@@ -24805,7 +24813,15 @@ async def obtener_mi_empresa(
             "uso_balanza": empresa.uso_balanza,
             "facturas_electronicas": empresa.facturas_electronicas,
             "created_at": empresa.created_at.isoformat() if empresa.created_at else None,
-            "updated_at": empresa.updated_at.isoformat() if empresa.updated_at else None
+            "updated_at": empresa.updated_at.isoformat() if empresa.updated_at else None,
+            
+            "metodos_pago": [
+            {
+                "id": metodo.id,
+                "nombre": metodo.nombre
+            }
+            for metodo in metodos_pago
+        ]
         }
     }
     
