@@ -60,7 +60,7 @@ import base64
 from fastapi import APIRouter, Request
 from fastapi.responses import RedirectResponse, JSONResponse
 from starlette.middleware.cors import CORSMiddleware
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from dateutil import parser
 from passlib.context import CryptContext
@@ -27372,4 +27372,257 @@ async def listar_ventas(
             detail="No se pudieron cargar las ventas"
         )
 
-"""  """
+
+
+class AbonarVentaSchema(BaseModel):
+    monto: Decimal = Field(gt=0)
+    metodo_pago_id: str
+
+class AbonarVentaSchema(BaseModel):
+    monto: Decimal = Field(gt=0)
+    metodo_pago_id: UUID
+
+
+@app.post("/ventas/{venta_id}/abonar")
+async def abonar_venta(
+    venta_id: UUID,
+    payload: AbonarVentaSchema,
+    request: Request,
+    db: AsyncSession = Depends(get_db)
+):
+    token = request.cookies.get(web_access_cookie_name())
+
+    if not token:
+        raise HTTPException(
+            status_code=401,
+            detail="No autenticado"
+        )
+
+    try:
+        token_data = jwt.decode(
+            token,
+            JWT_SECRET,
+            algorithms=[JWT_ALGORITHM]
+        )
+
+        if token_data.get("typ") != "access":
+            raise HTTPException(
+                status_code=401,
+                detail="Token inválido"
+            )
+
+        user_id = UUID(token_data["user_id"])
+        empresa_uuid = token_data["empresa_uuid"]
+
+    except HTTPException:
+        raise
+
+    except (JWTError, ValueError, TypeError, KeyError):
+        raise HTTPException(
+            status_code=401,
+            detail="Sesión inválida o expirada"
+        )
+
+    monto = Decimal(str(payload.monto))
+
+    if not monto.is_finite() or monto <= 0:
+        raise HTTPException(
+            status_code=400,
+            detail="El monto debe ser mayor que cero"
+        )
+
+    ahora = datetime.now(timezone.utc)
+
+    try:
+        q = await db.execute(
+            select(Venta).where(
+                Venta.id == venta_id,
+                Venta.empresa_uuid == empresa_uuid
+            ).with_for_update()
+        )
+
+        venta = q.scalar_one_or_none()
+
+        if not venta:
+            raise HTTPException(
+                status_code=404,
+                detail="Venta no encontrada"
+            )
+
+        pendiente_actual = Decimal(
+            str(venta.monto_pendiente or 0)
+        )
+
+        pagado_actual = Decimal(
+            str(venta.monto_pagado or 0)
+        )
+
+        if pendiente_actual <= 0:
+            raise HTTPException(
+                status_code=400,
+                detail="Esta venta no tiene saldo pendiente"
+            )
+
+        if monto > pendiente_actual:
+            raise HTTPException(
+                status_code=400,
+                detail="El abono supera el saldo pendiente"
+            )
+
+        q = await db.execute(
+            select(MetodoPago).where(
+                MetodoPago.id == payload.metodo_pago_id,
+                MetodoPago.empresa_uuid == empresa_uuid,
+                MetodoPago.activo == True
+            )
+        )
+
+        metodo_pago = q.scalar_one_or_none()
+
+        if not metodo_pago:
+            raise HTTPException(
+                status_code=404,
+                detail="Método de pago no encontrado o inactivo"
+            )
+
+        nuevo_pagado = pagado_actual + monto
+        nuevo_pendiente = pendiente_actual - monto
+
+        if nuevo_pendiente < 0:
+            nuevo_pendiente = Decimal("0")
+
+        nuevo_estado = (
+            "pagada"
+            if nuevo_pendiente == 0
+            else "pendiente"
+        )
+
+        pago_cursor = await obtener_siguiente_pagos_cursor(
+            db,
+            empresa_uuid
+        )
+
+        pago = Pago(
+            id=uuid.uuid4(),
+            empresa_uuid=empresa_uuid,
+            cliente_id=venta.cliente_id,
+            venta_id=venta.id,
+            metodo_pago_id=payload.metodo_pago_id,
+            monto=monto,
+            estado="aprobado",
+            fecha=ahora,
+            sync_status="synced",
+            version=1,
+            created_at=ahora,
+            updated_at=ahora,
+            sync_cursor=pago_cursor
+        )
+
+        db.add(pago)
+
+        venta.monto_pagado = nuevo_pagado
+        venta.monto_pendiente = nuevo_pendiente
+        venta.estado = nuevo_estado
+        venta.sync_status = "synced"
+        venta.version = (venta.version or 1) + 1
+        venta.sync_cursor = await obtener_siguiente_ventas_cursor(
+            db,
+            empresa_uuid
+        )
+        venta.updated_at = ahora
+
+        if venta.cliente_id:
+            q = await db.execute(
+                select(Cliente).where(
+                    Cliente.id == venta.cliente_id,
+                    Cliente.empresa_uuid == empresa_uuid
+                ).with_for_update()
+            )
+
+            cliente = q.scalar_one_or_none()
+
+            if cliente:
+                balance_actual = Decimal(
+                    str(cliente.balance or 0)
+                )
+
+                cliente.balance = max(
+                    balance_actual - monto,
+                    Decimal("0")
+                )
+
+                cliente.estado_credito = (
+                    "al_dia"
+                    if cliente.balance <= 0
+                    else "pendiente"
+                )
+
+                cliente.sync_status = "synced"
+                cliente.version = (cliente.version or 1) + 1
+                cliente.sync_cursor = await obtener_siguiente_clientes_cursor(
+                    db,
+                    empresa_uuid
+                )
+                cliente.updated_at = ahora
+
+        q = await db.execute(
+            select(Caja).where(
+                Caja.usuario_id == user_id,
+                Caja.empresa_uuid == empresa_uuid,
+                Caja.estado == "abierta"
+            ).with_for_update()
+        )
+
+        caja = q.scalar_one_or_none()
+
+        if caja:
+            movimiento_cursor = await obtener_siguiente_caja_movimientos_cursor(
+                db,
+                empresa_uuid
+            )
+
+            movimiento = CajaMovimiento(
+                id=uuid.uuid4(),
+                empresa_uuid=empresa_uuid,
+                caja_id=caja.id,
+                usuario_id=user_id,
+                venta_id=venta.id,
+                tipo="ingreso",
+                monto=monto,
+                descripcion=f"Abono venta #{str(venta.id)[-6:]}",
+                requiere_autorizacion=False,
+                estado_autorizacion="no_requiere",
+                sync_status="synced",
+                sync_cursor=movimiento_cursor
+            )
+
+            db.add(movimiento)
+
+        await db.commit()
+
+        await db.refresh(venta)
+        await db.refresh(pago)
+
+        return {
+            "ok": True,
+            "venta_id": str(venta.id),
+            "pago_id": str(pago.id),
+            "monto_abono": float(monto),
+            "monto_pagado": float(venta.monto_pagado),
+            "monto_pendiente": float(venta.monto_pendiente),
+            "estado": venta.estado,
+            "sync_cursor": venta.sync_cursor
+        }
+
+    except HTTPException:
+        await db.rollback()
+        raise
+
+    except Exception:
+        await db.rollback()
+        logger.exception("ERROR ABONANDO VENTA")
+
+        raise HTTPException(
+            status_code=500,
+            detail="Error interno al registrar el abono"
+        )
