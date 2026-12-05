@@ -60,7 +60,7 @@ import base64
 from fastapi import APIRouter, Request
 from fastapi.responses import RedirectResponse, JSONResponse
 from starlette.middleware.cors import CORSMiddleware
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from dateutil import parser
 from passlib.context import CryptContext
@@ -27626,3 +27626,724 @@ async def abonar_venta(
             status_code=500,
             detail="Error interno al registrar el abono"
         )
+
+def numero_devolucion(valor):
+    if valor is None:
+        return Decimal("0")
+
+    try:
+        numero = Decimal(str(valor))
+    except Exception:
+        raise ValueError("Se encontró un importe numérico inválido")
+
+    if not numero.is_finite():
+        raise ValueError("Se encontró un importe numérico inválido")
+
+    return numero
+
+
+def redondear_devolucion(valor):
+    return numero_devolucion(valor).quantize(
+        Decimal("0.01"),
+        rounding=ROUND_HALF_UP
+    )
+
+
+def casi_igual_devolucion(a, b):
+    return (
+        abs(
+            redondear_devolucion(a) -
+            redondear_devolucion(b)
+        ) <= Decimal("0.01")
+    )
+
+
+def reconstruir_importes_originales(venta, detalles):
+
+    if not detalles:
+        raise ValueError("La venta no contiene detalles para devolver")
+
+    total_venta = redondear_devolucion(venta["total"])
+    itbis_venta = redondear_devolucion(venta["itbis"])
+    descuento_cabecera = redondear_devolucion(
+        venta["descuento_monto"]
+    )
+
+    def sumar(campo):
+        return redondear_devolucion(
+            sum(
+                (
+                    numero_devolucion(d.get(campo))
+                    for d in detalles
+                ),
+                Decimal("0")
+            )
+        )
+
+    itbis_detalles = sumar("itbis")
+    descuentos_individuales = sumar("descuento_monto")
+
+    def resolver_base_desde_total(total, tasa):
+
+        total = redondear_devolucion(total)
+        tasa = numero_devolucion(tasa)
+
+        if total < 0:
+            raise ValueError("Se encontró un total negativo en un producto")
+
+        if tasa <= 0:
+            return total
+
+        total_centavos = int(total * 100)
+
+        aproximado = int(
+            (
+                Decimal(total_centavos) /
+                (Decimal("1") + tasa / 100)
+            ).quantize(
+                Decimal("1"),
+                rounding=ROUND_HALF_UP
+            )
+        )
+
+        mejor_base = None
+        menor_diferencia = None
+
+        for base in range(
+            max(0, aproximado - 5),
+            min(total_centavos, aproximado + 5) + 1
+        ):
+            impuesto = int(
+                (
+                    Decimal(base) * tasa / 100
+                ).quantize(
+                    Decimal("1"),
+                    rounding=ROUND_HALF_UP
+                )
+            )
+
+            diferencia = abs(
+                base + impuesto - total_centavos
+            )
+
+            if (
+                menor_diferencia is None
+                or diferencia < menor_diferencia
+            ):
+                menor_diferencia = diferencia
+                mejor_base = base
+
+            if diferencia == 0:
+                break
+
+        if mejor_base is None or menor_diferencia > 1:
+            raise ValueError(
+                "No se pudo reconstruir la base imponible de un producto"
+            )
+
+        return Decimal(mejor_base) / 100
+
+    def validar_datos_fiscales_guardados():
+
+        for d in detalles:
+
+            base = redondear_devolucion(d.get("base_imponible"))
+            itbis_neto = redondear_devolucion(d.get("itbis_neto"))
+            itbis = redondear_devolucion(d.get("itbis"))
+            reduccion = redondear_devolucion(d.get("reduccion_itbis"))
+            descuento_global = redondear_devolucion(
+                d.get("descuento_global_asignado")
+            )
+
+            subtotal = redondear_devolucion(d.get("subtotal"))
+            total = redondear_devolucion(d.get("total"))
+
+            # Los campos fiscales tienen DEFAULT 0.
+            # Por eso no basta con comprobar que no sean NULL.
+            # Deben coincidir matemáticamente con los importes de la línea.
+
+            if (
+                base < 0
+                or itbis_neto < 0
+                or reduccion < 0
+                or descuento_global < 0
+            ):
+                return False
+
+            if not casi_igual_devolucion(
+                base + itbis_neto,
+                total
+            ):
+                return False
+
+            if not casi_igual_devolucion(
+                itbis - itbis_neto,
+                reduccion
+            ):
+                return False
+
+            if not casi_igual_devolucion(
+                subtotal - base,
+                descuento_global
+            ):
+                return False
+
+        suma_itbis = sumar("itbis")
+
+        suma_base = redondear_devolucion(
+            sum(
+                (
+                    numero_devolucion(d.get("base_imponible"))
+                    for d in detalles
+                ),
+                Decimal("0")
+            )
+        )
+
+        suma_itbis_neto = redondear_devolucion(
+            sum(
+                (
+                    numero_devolucion(d.get("itbis_neto"))
+                    for d in detalles
+                ),
+                Decimal("0")
+            )
+        )
+
+        suma_global = redondear_devolucion(
+            sum(
+                (
+                    numero_devolucion(d.get("descuento_global_asignado"))
+                    for d in detalles
+                ),
+                Decimal("0")
+            )
+        )
+
+        suma_reduccion = redondear_devolucion(
+            sum(
+                (
+                    numero_devolucion(d.get("reduccion_itbis"))
+                    for d in detalles
+                ),
+                Decimal("0")
+            )
+        )
+
+        return (
+            casi_igual_devolucion(
+                suma_base + suma_itbis_neto,
+                total_venta
+            )
+            and casi_igual_devolucion(
+                suma_itbis,
+                itbis_venta
+            )
+            and casi_igual_devolucion(
+                descuentos_individuales +
+                suma_global +
+                suma_reduccion,
+                descuento_cabecera
+            )
+        )
+
+    datos_nuevos_consistentes = validar_datos_fiscales_guardados()
+
+    importes_reconstruidos = []
+
+    if datos_nuevos_consistentes:
+
+        for detalle in detalles:
+
+            base = redondear_devolucion(
+                detalle["base_imponible"]
+            )
+
+            itbis_neto = redondear_devolucion(
+                detalle["itbis_neto"]
+            )
+
+            itbis_original = redondear_devolucion(
+                detalle["itbis"]
+            )
+
+            importes_reconstruidos.append({
+                **detalle,
+                "base_imponible": base,
+                "descuento_global_asignado": redondear_devolucion(
+                    detalle["descuento_global_asignado"]
+                ),
+                "itbis_original": itbis_original,
+                "itbis_neto": itbis_neto,
+                "reduccion_itbis": redondear_devolucion(
+                    detalle["reduccion_itbis"]
+                ),
+                "subtotal_reembolsable": base,
+                "itbis_reembolsable": itbis_neto,
+                "total_reembolsable": redondear_devolucion(
+                    detalle["total"]
+                )
+            })
+
+    else:
+
+        detalle_guarda_itbis_original = casi_igual_devolucion(
+            itbis_detalles,
+            itbis_venta
+        )
+
+        for detalle in detalles:
+
+            subtotal = redondear_devolucion(
+                detalle["subtotal"]
+            )
+
+            total = redondear_devolucion(
+                detalle["total"]
+            )
+
+            impuesto_guardado = redondear_devolucion(
+                detalle["itbis"]
+            )
+
+            bruto_original = redondear_devolucion(
+                numero_devolucion(detalle["cantidad"]) *
+                numero_devolucion(detalle["precio_unitario"])
+            )
+
+            tasa = numero_devolucion(
+                detalle["tasa_itbis"]
+            )
+
+            if detalle_guarda_itbis_original:
+
+                itbis_original = impuesto_guardado
+
+                base_imponible = resolver_base_desde_total(
+                    total,
+                    tasa
+                )
+
+                itbis_neto = redondear_devolucion(
+                    total - base_imponible
+                )
+
+            else:
+
+                itbis_neto = impuesto_guardado
+
+                base_imponible = redondear_devolucion(
+                    total - itbis_neto
+                )
+
+                itbis_original = redondear_devolucion(
+                    bruto_original * tasa / 100
+                )
+
+            descuento_global_asignado = redondear_devolucion(
+                subtotal - base_imponible
+            )
+
+            reduccion_itbis = redondear_devolucion(
+                itbis_original - itbis_neto
+            )
+
+            importes_reconstruidos.append({
+                **detalle,
+                "base_imponible": base_imponible,
+                "descuento_global_asignado": descuento_global_asignado,
+                "itbis_original": itbis_original,
+                "itbis_neto": itbis_neto,
+                "reduccion_itbis": reduccion_itbis,
+                "subtotal_reembolsable": base_imponible,
+                "itbis_reembolsable": itbis_neto,
+                "total_reembolsable": total
+            })
+
+    itbis_original_reconstruido = redondear_devolucion(
+        sum(
+            (
+                numero_devolucion(d["itbis_original"])
+                for d in importes_reconstruidos
+            ),
+            Decimal("0")
+        )
+    )
+
+    descuento_global_reconstruido = redondear_devolucion(
+        sum(
+            (
+                numero_devolucion(d["descuento_global_asignado"])
+                for d in importes_reconstruidos
+            ),
+            Decimal("0")
+        )
+    )
+
+    reduccion_itbis_total = redondear_devolucion(
+        sum(
+            (
+                numero_devolucion(d["reduccion_itbis"])
+                for d in importes_reconstruidos
+            ),
+            Decimal("0")
+        )
+    )
+
+    total_reconstruido = redondear_devolucion(
+        sum(
+            (
+                numero_devolucion(d["total_reembolsable"])
+                for d in importes_reconstruidos
+            ),
+            Decimal("0")
+        )
+    )
+
+    descuento_total_reconstruido = redondear_devolucion(
+        descuentos_individuales +
+        descuento_global_reconstruido +
+        reduccion_itbis_total
+    )
+
+    importes_fiscales_consistentes = (
+        casi_igual_devolucion(
+            total_reconstruido,
+            total_venta
+        )
+        and casi_igual_devolucion(
+            itbis_original_reconstruido,
+            itbis_venta
+        )
+        and casi_igual_devolucion(
+            descuento_total_reconstruido,
+            descuento_cabecera
+        )
+        and all(
+            (
+                numero_devolucion(d["base_imponible"]) >= 0
+                and numero_devolucion(d["itbis_neto"]) >= 0
+                and numero_devolucion(d["descuento_global_asignado"]) >= 0
+                and numero_devolucion(d["reduccion_itbis"]) >= 0
+                and casi_igual_devolucion(
+                    numero_devolucion(d["base_imponible"]) +
+                    numero_devolucion(d["itbis_neto"]),
+                    d["total_reembolsable"]
+                )
+                and casi_igual_devolucion(
+                    numero_devolucion(d["itbis_original"]) -
+                    numero_devolucion(d["itbis_neto"]),
+                    d["reduccion_itbis"]
+                )
+                and casi_igual_devolucion(
+                    numero_devolucion(d["subtotal"]) -
+                    numero_devolucion(d["base_imponible"]),
+                    d["descuento_global_asignado"]
+                )
+            )
+            for d in importes_reconstruidos
+        )
+    )
+
+    if not importes_fiscales_consistentes:
+
+        logger.error(
+            "ERROR RECONSTRUYENDO DEVOLUCIÓN: %s",
+            {
+                "total_venta": str(total_venta),
+                "total_reconstruido": str(total_reconstruido),
+                "itbis_venta": str(itbis_venta),
+                "itbis_reconstruido": str(itbis_original_reconstruido),
+                "descuento_cabecera": str(descuento_cabecera),
+                "descuento_reconstruido": str(descuento_total_reconstruido),
+                "descuentos_individuales": str(descuentos_individuales),
+                "descuento_global": str(descuento_global_reconstruido),
+                "reduccion_itbis": str(reduccion_itbis_total),
+                "datos_fiscales_guardados": datos_nuevos_consistentes
+            }
+        )
+
+        raise ValueError(
+            "No se puede reconstruir con seguridad el descuento de esta venta. "
+            "Revise sus importes fiscales antes de procesar una devolución."
+        )
+
+    resultado = []
+
+    for detalle in importes_reconstruidos:
+
+        bruto_original = redondear_devolucion(
+            numero_devolucion(detalle["cantidad"]) *
+            numero_devolucion(detalle["precio_unitario"])
+        )
+
+        descuento_individual_original = redondear_devolucion(
+            bruto_original -
+            numero_devolucion(detalle["subtotal"])
+        )
+
+        descuento_individual_registrado = redondear_devolucion(
+            detalle["descuento_monto"]
+        )
+
+        resultado.append({
+            **detalle,
+            "descuento_individual_reconstruible": (
+                descuento_individual_original >= 0
+                and casi_igual_devolucion(
+                    descuento_individual_original,
+                    descuento_individual_registrado
+                )
+            )
+        })
+
+    return resultado
+
+
+@app.get("/ventas/{venta_id}/previsualizar-devolucion")
+async def previsualizar_devolucion(
+    venta_id: UUID,
+    request: Request,
+    db: AsyncSession = Depends(get_db)
+):
+    import json
+
+    token = request.cookies.get(web_access_cookie_name())
+
+    if not token:
+        raise HTTPException(
+            status_code=401,
+            detail="No autenticado"
+        )
+
+    try:
+        token_data = jwt.decode(
+            token,
+            JWT_SECRET,
+            algorithms=[JWT_ALGORITHM]
+        )
+
+        if token_data.get("typ") != "access":
+            raise HTTPException(
+                status_code=401,
+                detail="Token inválido"
+            )
+
+        empresa_uuid = token_data.get("empresa_uuid")
+
+    except HTTPException:
+        raise
+
+    except (JWTError, ValueError, TypeError, KeyError):
+        raise HTTPException(
+            status_code=401,
+            detail="Sesión inválida o expirada"
+        )
+
+    if not empresa_uuid:
+        raise HTTPException(
+            status_code=401,
+            detail="La sesión no contiene una empresa válida"
+        )
+
+    try:
+
+        q = await db.execute(
+            select(Venta).where(
+                Venta.id == venta_id,
+                Venta.empresa_uuid == empresa_uuid,
+                Venta.deleted_at.is_(None)
+            )
+        )
+
+        venta = q.scalar_one_or_none()
+
+        if not venta:
+            raise HTTPException(
+                status_code=404,
+                detail="La venta no existe"
+            )
+
+        q = await db.execute(
+            text("""
+                WITH devoluciones_acumuladas AS (
+                    SELECT
+                        dd.venta_detalle_id,
+                        SUM(dd.cantidad) AS cantidad_devuelta,
+                        SUM(dd.subtotal) AS subtotal_devuelto,
+                        SUM(dd.itbis) AS itbis_devuelto,
+                        SUM(dd.total) AS total_devuelto
+                    FROM devolucion_detalle dd
+                    INNER JOIN devoluciones d
+                        ON d.id = dd.devolucion_id
+                        AND d.empresa_uuid = dd.empresa_uuid
+                    WHERE dd.empresa_uuid = :empresa_uuid
+                        AND d.empresa_uuid = :empresa_uuid
+                        AND d.estado = 'completada'
+                        AND d.deleted_at IS NULL
+                        AND dd.deleted_at IS NULL
+                    GROUP BY dd.venta_detalle_id
+                )
+
+                SELECT
+                    vd.id,
+                    vd.empresa_uuid,
+                    vd.venta_id,
+                    vd.producto_id,
+                    COALESCE(p.nombre, 'Producto') AS producto_nombre,
+                    vd.cantidad,
+                    vd.precio_unitario,
+                    vd.descuento_tipo,
+                    vd.descuento_porcentaje,
+                    vd.descuento_monto,
+                    vd.descuentos_promocionales,
+                    vd.tasa_itbis,
+                    vd.subtotal,
+                    vd.itbis,
+                    vd.itbis_neto,
+                    vd.reduccion_itbis,
+                    vd.base_imponible,
+                    vd.descuento_global_asignado,
+                    vd.total,
+
+                    COALESCE(da.cantidad_devuelta, 0)
+                        AS cantidad_devuelta,
+
+                    COALESCE(da.subtotal_devuelto, 0)
+                        AS subtotal_devuelto,
+
+                    COALESCE(da.itbis_devuelto, 0)
+                        AS itbis_devuelto,
+
+                    COALESCE(da.total_devuelto, 0)
+                        AS total_devuelto
+
+                FROM venta_detalle vd
+
+                LEFT JOIN productos p
+                    ON p.id = vd.producto_id
+                    AND p.empresa_uuid = vd.empresa_uuid
+
+                LEFT JOIN devoluciones_acumuladas da
+                    ON da.venta_detalle_id = vd.id
+
+                WHERE vd.venta_id = :venta_id
+                    AND vd.empresa_uuid = :empresa_uuid
+                    AND vd.deleted_at IS NULL
+
+                ORDER BY vd.created_at, vd.id
+            """),
+            {
+                "venta_id": venta_id,
+                "empresa_uuid": empresa_uuid
+            }
+        )
+
+        detalles_originales = [
+            dict(detalle)
+            for detalle in q.mappings().all()
+        ]
+
+        venta_original = {
+            "total": venta.total,
+            "itbis": venta.itbis,
+            "descuento_monto": venta.descuento_monto
+        }
+
+        detalles_reconstruidos = reconstruir_importes_originales(
+            venta_original,
+            detalles_originales
+        )
+
+        detalles = []
+
+        campos_numericos = [
+            "cantidad",
+            "cantidad_devuelta",
+            "precio_unitario",
+            "descuento_monto",
+            "descuento_global_asignado",
+            "base_imponible",
+            "itbis_neto",
+            "reduccion_itbis",
+            "subtotal",
+            "itbis",
+            "total",
+            "subtotal_devuelto",
+            "itbis_devuelto",
+            "total_devuelto",
+            "subtotal_reembolsable",
+            "itbis_reembolsable",
+            "total_reembolsable",
+            "itbis_original",
+            "descuento_porcentaje",
+            "tasa_itbis"
+        ]
+
+        for detalle in detalles_reconstruidos:
+
+            resultado = {
+                **detalle,
+                "id": str(detalle["id"]),
+                "empresa_uuid": str(detalle["empresa_uuid"]),
+                "venta_id": str(detalle["venta_id"]),
+                "producto_id": (
+                    str(detalle["producto_id"])
+                    if detalle["producto_id"]
+                    else None
+                )
+            }
+
+            promociones = resultado.get(
+                "descuentos_promocionales"
+            )
+
+            if isinstance(promociones, str):
+                try:
+                    promociones = json.loads(promociones)
+                except (ValueError, TypeError):
+                    promociones = []
+
+            resultado["descuentos_promocionales"] = (
+                promociones
+                if isinstance(promociones, list)
+                else []
+            )
+
+            for campo in campos_numericos:
+                if campo in resultado:
+                    resultado[campo] = float(
+                        numero_devolucion(resultado[campo])
+                    )
+
+            resultado["descuento_individual_reconstruible"] = bool(
+                resultado["descuento_individual_reconstruible"]
+            )
+
+            detalles.append(resultado)
+
+        return {
+            "ok": True,
+            "productos": detalles
+        }
+
+    except HTTPException:
+        raise
+
+    except ValueError as error:
+        raise HTTPException(
+            status_code=422,
+            detail=str(error)
+        )
+
+    except Exception:
+        logger.exception(
+            "ERROR PREVISUALIZANDO DEVOLUCIÓN"
+        )
+
+        raise HTTPException(
+            status_code=500,
+            detail="No se pudo calcular la vista previa de la devolución"
+        )
+   
+"""  """
