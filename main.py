@@ -28346,4 +28346,2314 @@ async def previsualizar_devolucion(
             detail="No se pudo calcular la vista previa de la devolución"
         )
    
-"""  """
+
+
+@app.post("/devoluciones")
+async def crear_devolucion_endpoint(
+    request: Request,
+    payload: dict,
+    db: AsyncSession = Depends(get_db)
+):
+    try:
+        usuario = await obtener_usuario_web_autenticado(request, db)
+
+        empresa_uuid = usuario.empresa_uuid
+
+        if not empresa_uuid:
+            raise HTTPException(
+                status_code=403,
+                detail="El usuario no tiene una empresa asignada"
+            )
+
+        if payload.get("empresa_uuid") and str(payload["empresa_uuid"]) != str(empresa_uuid):
+            raise HTTPException(
+                status_code=403,
+                detail="La empresa enviada no corresponde al usuario autenticado"
+            )
+
+        try:
+            devolucion_id = UUID(str(payload["id"]))
+            venta_id = UUID(str(payload["venta_id"]))
+            caja_id = UUID(str(payload["caja"]))
+
+            cliente_id = (
+                UUID(str(payload["cliente_id"]))
+                if payload.get("cliente_id")
+                else None
+            )
+
+            usuario_id = (
+                UUID(str(payload["usuario_id"]))
+                if payload.get("usuario_id")
+                else None
+            )
+
+        except (KeyError, ValueError, TypeError):
+            raise HTTPException(
+                status_code=400,
+                detail="Los identificadores de la devolución no son válidos"
+            )
+
+        q = await db.execute(
+            select(Devolucion).where(
+                Devolucion.id == devolucion_id,
+                Devolucion.empresa_uuid == empresa_uuid
+            )
+        )
+
+        devolucion_existente = q.scalar_one_or_none()
+
+        if devolucion_existente:
+            return {
+                "ok": True,
+                "message": "La devolución ya existe",
+                "id": str(devolucion_existente.id)
+            }
+
+        def convertir_decimal(valor):
+            resultado = Decimal(str(valor if valor is not None else 0))
+
+            if not resultado.is_finite():
+                raise HTTPException(
+                    status_code=400,
+                    detail="La devolución contiene un importe no válido"
+                )
+
+            return resultado
+
+        detalles = payload.get("detalles", [])
+
+        if not isinstance(detalles, list):
+            raise HTTPException(
+                status_code=400,
+                detail="Los detalles de la devolución deben ser una lista"
+            )
+
+        sync_cursor = await obtener_siguiente_devoluciones_cursor(
+            db,
+            empresa_uuid
+        )
+
+        devolucion = Devolucion(
+            id=devolucion_id,
+            empresa_uuid=empresa_uuid,
+            venta_id=venta_id,
+            cliente_id=cliente_id,
+            caja=caja_id,
+            ncf=payload.get("ncf"),
+            ncf_modificado=payload.get("ncf_modificado"),
+            fecha=(
+                parse_datetime(payload["fecha"])
+                if payload.get("fecha")
+                else None
+            ),
+            tipo=payload.get("tipo", "parcial"),
+            subtotal=convertir_decimal(payload.get("subtotal", 0)),
+            itbis=convertir_decimal(payload.get("itbis", 0)),
+            total=convertir_decimal(payload.get("total", 0)),
+            motivo=payload.get("motivo"),
+            estado=payload.get("estado", "completada"),
+            usuario_id=usuario_id,
+            sync_status="synced",
+            deleted_at=(
+                parse_datetime(payload["deleted_at"])
+                if payload.get("deleted_at")
+                else None
+            ),
+            created_at=(
+                parse_datetime(payload["created_at"])
+                if payload.get("created_at")
+                else None
+            ),
+            updated_at=(
+                parse_datetime(payload["updated_at"])
+                if payload.get("updated_at")
+                else None
+            ),
+            sync_cursor=sync_cursor
+        )
+
+        db.add(devolucion)
+
+        await db.flush()
+
+        detalles_creados = 0
+
+        for detalle_data in detalles:
+
+            try:
+                detalle_id = UUID(str(detalle_data["id"]))
+                venta_detalle_id = UUID(
+                    str(detalle_data["venta_detalle_id"])
+                )
+                producto_id = UUID(
+                    str(detalle_data["producto_id"])
+                )
+
+            except (KeyError, ValueError, TypeError):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Un detalle contiene identificadores no válidos"
+                )
+
+            q_detalle = await db.execute(
+                select(DevolucionDetalle).where(
+                    DevolucionDetalle.id == detalle_id,
+                    DevolucionDetalle.empresa_uuid == empresa_uuid
+                )
+            )
+
+            detalle_existente = q_detalle.scalar_one_or_none()
+
+            if detalle_existente:
+                continue
+
+            detalle_cursor = (
+                await obtener_siguiente_devolucion_detalle_cursor(
+                    db,
+                    empresa_uuid
+                )
+            )
+
+            detalle = DevolucionDetalle(
+                id=detalle_id,
+                empresa_uuid=empresa_uuid,
+                devolucion_id=devolucion_id,
+                venta_detalle_id=venta_detalle_id,
+                producto_id=producto_id,
+                cantidad=convertir_decimal(
+                    detalle_data.get("cantidad", 0)
+                ),
+                precio_unitario=convertir_decimal(
+                    detalle_data.get("precio_unitario", 0)
+                ),
+                subtotal=convertir_decimal(
+                    detalle_data.get("subtotal", 0)
+                ),
+                itbis=convertir_decimal(
+                    detalle_data.get("itbis", 0)
+                ),
+                total=convertir_decimal(
+                    detalle_data.get("total", 0)
+                ),
+                sync_status="synced",
+                sync_cursor=detalle_cursor,
+                deleted_at=(
+                    parse_datetime(detalle_data["deleted_at"])
+                    if detalle_data.get("deleted_at")
+                    else None
+                ),
+                created_at=(
+                    parse_datetime(detalle_data["created_at"])
+                    if detalle_data.get("created_at")
+                    else None
+                ),
+                updated_at=(
+                    parse_datetime(detalle_data["updated_at"])
+                    if detalle_data.get("updated_at")
+                    else None
+                )
+            )
+
+            db.add(detalle)
+            detalles_creados += 1
+
+        await db.commit()
+
+        return {
+            "ok": True,
+            "message": "Devolución creada correctamente",
+            "data": {
+                "id": str(devolucion_id),
+                "venta_id": str(venta_id),
+                "detalles_creados": detalles_creados,
+                "sync_cursor": sync_cursor
+            }
+        }
+
+    except HTTPException:
+        await db.rollback()
+        raise
+
+    except Exception as e:
+        await db.rollback()
+        print("ERROR CREANDO DEVOLUCIÓN:", str(e))
+
+        raise HTTPException(
+            status_code=500,
+            detail="Error interno al crear la devolución"
+        )
+
+
+
+def redondear(valor):
+    return float(
+        Decimal(str(valor or 0)).quantize(
+            Decimal("0.01"),
+            rounding=ROUND_HALF_UP
+        )
+    )
+
+
+def numero(valor):
+    return float(valor or 0)
+
+
+def casi_igual(a, b):
+    return abs(redondear(a) - redondear(b)) < 0.001
+
+
+def reconstruir_importes_originales(venta, detalles):
+
+    def sumar(campo):
+        return redondear(
+            sum(numero(d.get(campo)) for d in detalles)
+        )
+
+    if not detalles:
+        raise ValueError(
+            "La venta no contiene detalles para devolver"
+        )
+
+    total_venta = redondear(venta["total"])
+    itbis_original_venta = redondear(venta["itbis"])
+    descuento_cabecera = redondear(venta["descuento_monto"])
+
+    itbis_detalles_guardado = sumar("itbis")
+    descuentos_individuales = sumar("descuento_monto")
+
+    def resolver_base_desde_total(total, tasa):
+
+        total_centavos = round(redondear(total) * 100)
+        tasa = numero(tasa)
+
+        if tasa <= 0:
+            return total_centavos / 100
+
+        aproximado = round(
+            total_centavos / (1 + tasa / 100)
+        )
+
+        mejor_base = None
+        menor_diferencia = float("inf")
+
+        for base in range(
+            max(0, aproximado - 3),
+            min(total_centavos, aproximado + 3) + 1
+        ):
+            impuesto = int(
+                Decimal(str(base * tasa / 100)).quantize(
+                    Decimal("1"),
+                    rounding=ROUND_HALF_UP
+                )
+            )
+
+            diferencia = abs(
+                base + impuesto - total_centavos
+            )
+
+            if diferencia < menor_diferencia:
+                menor_diferencia = diferencia
+                mejor_base = base
+
+            if diferencia == 0:
+                break
+
+        if mejor_base is None or menor_diferencia > 1:
+            raise ValueError(
+                "No se pudo reconstruir la base imponible de un producto"
+            )
+
+        return mejor_base / 100
+
+    campos_fiscales = [
+        "base_imponible",
+        "itbis_neto",
+        "descuento_global_asignado",
+        "reduccion_itbis"
+    ]
+
+    campos_disponibles = all(
+        all(d.get(campo) is not None for campo in campos_fiscales)
+        for d in detalles
+    )
+
+    datos_consistentes = campos_disponibles and all(
+        numero(d["base_imponible"]) >= -0.001
+        and numero(d["itbis_neto"]) >= -0.001
+        and casi_igual(
+            numero(d["base_imponible"]) +
+            numero(d["itbis_neto"]),
+            d["total"]
+        )
+        and casi_igual(
+            numero(d["itbis"]) - numero(d["itbis_neto"]),
+            d["reduccion_itbis"]
+        )
+        and casi_igual(
+            numero(d["subtotal"]) -
+            numero(d["base_imponible"]),
+            d["descuento_global_asignado"]
+        )
+        for d in detalles
+    )
+
+    reconstruidos = []
+
+    if datos_consistentes:
+
+        for d in detalles:
+            base = redondear(d["base_imponible"])
+            itbis_neto = redondear(d["itbis_neto"])
+
+            reconstruidos.append({
+                **d,
+                "base_imponible": base,
+                "descuento_global_asignado": redondear(
+                    d["descuento_global_asignado"]
+                ),
+                "itbis_original": redondear(d["itbis"]),
+                "itbis_neto": itbis_neto,
+                "reduccion_itbis": redondear(
+                    d["reduccion_itbis"]
+                ),
+                "subtotal_reembolsable": base,
+                "itbis_reembolsable": itbis_neto,
+                "total_reembolsable": redondear(d["total"])
+            })
+
+    else:
+
+        detalle_guarda_itbis_original = casi_igual(
+            itbis_detalles_guardado,
+            itbis_original_venta
+        )
+
+        for d in detalles:
+
+            subtotal = redondear(d["subtotal"])
+            total = redondear(d["total"])
+            impuesto_guardado = redondear(d["itbis"])
+
+            bruto_original = redondear(
+                numero(d["cantidad"]) *
+                numero(d["precio_unitario"])
+            )
+
+            tasa = numero(d["tasa_itbis"])
+
+            if detalle_guarda_itbis_original:
+
+                itbis_original = impuesto_guardado
+
+                base = resolver_base_desde_total(
+                    total,
+                    tasa
+                )
+
+                itbis_neto = redondear(total - base)
+
+            else:
+
+                itbis_neto = impuesto_guardado
+                base = redondear(total - itbis_neto)
+
+                itbis_original = redondear(
+                    bruto_original * tasa / 100
+                )
+
+            descuento_global = redondear(
+                subtotal - base
+            )
+
+            reduccion = redondear(
+                itbis_original - itbis_neto
+            )
+
+            reconstruidos.append({
+                **d,
+                "base_imponible": base,
+                "descuento_global_asignado": descuento_global,
+                "itbis_original": itbis_original,
+                "itbis_neto": itbis_neto,
+                "reduccion_itbis": reduccion,
+                "subtotal_reembolsable": base,
+                "itbis_reembolsable": itbis_neto,
+                "total_reembolsable": total
+            })
+
+    itbis_reconstruido = redondear(
+        sum(numero(d["itbis_original"]) for d in reconstruidos)
+    )
+
+    descuento_global = redondear(
+        sum(numero(d["descuento_global_asignado"]) for d in reconstruidos)
+    )
+
+    reduccion_total = redondear(
+        sum(numero(d["reduccion_itbis"]) for d in reconstruidos)
+    )
+
+    total_reconstruido = redondear(
+        sum(numero(d["total_reembolsable"]) for d in reconstruidos)
+    )
+
+    descuento_total = redondear(
+        descuentos_individuales +
+        descuento_global +
+        reduccion_total
+    )
+
+    consistente = (
+        casi_igual(total_reconstruido, total_venta)
+        and casi_igual(itbis_reconstruido, itbis_original_venta)
+        and casi_igual(descuento_total, descuento_cabecera)
+        and all(
+            numero(d["base_imponible"]) >= -0.001
+            and numero(d["itbis_neto"]) >= -0.001
+            and numero(d["descuento_global_asignado"]) >= -0.001
+            and numero(d["reduccion_itbis"]) >= -0.001
+            and casi_igual(
+                numero(d["base_imponible"]) +
+                numero(d["itbis_neto"]),
+                d["total_reembolsable"]
+            )
+            and casi_igual(
+                numero(d["itbis_original"]) -
+                numero(d["itbis_neto"]),
+                d["reduccion_itbis"]
+            )
+            and casi_igual(
+                numero(d["subtotal"]) -
+                numero(d["base_imponible"]),
+                d["descuento_global_asignado"]
+            )
+            for d in reconstruidos
+        )
+    )
+
+    if not consistente:
+        print(
+            "ERROR RECONSTRUYENDO DEVOLUCIÓN:",
+            {
+                "total_venta": total_venta,
+                "total_reconstruido": total_reconstruido,
+                "itbis_original": itbis_original_venta,
+                "itbis_reconstruido": itbis_reconstruido,
+                "descuento_cabecera": descuento_cabecera,
+                "descuento_reconstruido": descuento_total
+            }
+        )
+
+        raise ValueError(
+            "No se puede reconstruir con seguridad el descuento de esta venta histórica. Revise sus importes fiscales antes de procesar una devolución."
+        )
+
+    resultado = []
+
+    for d in reconstruidos:
+
+        bruto = redondear(
+            numero(d["cantidad"]) *
+            numero(d["precio_unitario"])
+        )
+
+        descuento_individual = redondear(
+            bruto - numero(d["subtotal"])
+        )
+
+        descuento_registrado = redondear(
+            d["descuento_monto"]
+        )
+
+        resultado.append({
+            **d,
+            "descuento_individual_reconstruible": (
+                descuento_individual >= -0.001
+                and casi_igual(
+                    descuento_individual,
+                    descuento_registrado
+                )
+            )
+        })
+
+    return resultado
+
+
+def calcular_importe_devolucion(
+    detalle,
+    cantidad_solicitada
+):
+
+    cantidad_vendida = numero(detalle["cantidad"])
+    cantidad_devuelta = numero(detalle["cantidad_devuelta"])
+
+    cantidad_disponible = max(
+        cantidad_vendida - cantidad_devuelta,
+        0
+    )
+
+    if (
+        cantidad_vendida <= 0
+        or cantidad_solicitada <= 0
+        or cantidad_solicitada > cantidad_disponible + 0.000001
+    ):
+        raise ValueError(
+            "La cantidad solicitada supera la cantidad disponible para devolver"
+        )
+
+    subtotal_original = redondear(
+        detalle["subtotal_reembolsable"]
+    )
+
+    itbis_original = redondear(
+        detalle.get("itbis_reembolsable")
+        if detalle.get("itbis_reembolsable") is not None
+        else detalle.get("itbis_neto", detalle.get("itbis"))
+    )
+
+    total_original = redondear(
+        detalle.get("total_reembolsable")
+        if detalle.get("total_reembolsable") is not None
+        else subtotal_original + itbis_original
+    )
+
+    subtotal_devuelto = redondear(
+        detalle["subtotal_devuelto"]
+    )
+
+    itbis_devuelto = redondear(
+        detalle["itbis_devuelto"]
+    )
+
+    total_devuelto = redondear(
+        detalle["total_devuelto"]
+    )
+
+    if (
+        subtotal_devuelto > subtotal_original + 0.001
+        or itbis_devuelto > itbis_original + 0.001
+        or total_devuelto > total_original + 0.001
+    ):
+        raise ValueError(
+            "Las devoluciones anteriores exceden el importe original de una línea; requiere revisión manual"
+        )
+
+    agota_linea = (
+        abs(cantidad_solicitada - cantidad_disponible) < 0.000001
+    )
+
+    def proporcional(importe):
+        return redondear(
+            importe * cantidad_solicitada / cantidad_vendida
+        )
+
+    subtotal = (
+        redondear(subtotal_original - subtotal_devuelto)
+        if agota_linea
+        else min(
+            proporcional(subtotal_original),
+            redondear(subtotal_original - subtotal_devuelto)
+        )
+    )
+
+    itbis = (
+        redondear(itbis_original - itbis_devuelto)
+        if agota_linea
+        else min(
+            proporcional(itbis_original),
+            redondear(itbis_original - itbis_devuelto)
+        )
+    )
+
+    total = redondear(subtotal + itbis)
+
+    if total > redondear(total_original - total_devuelto) + 0.001:
+        raise ValueError(
+            "El importe de la devolución excede el saldo reembolsable de una línea"
+        )
+
+    return {
+        "subtotal": subtotal,
+        "itbis": itbis,
+        "total": total
+    }
+
+
+@app.post("/ventas/{venta_id}/devolver")
+async def crear_devolucion(
+    venta_id: UUID,
+    payload: dict,
+    request: Request,
+    db: AsyncSession = Depends(get_db)
+):
+    etapa = "Autenticando usuario"
+    usuario_id = None
+    empresa_uuid = None
+
+    try:
+        usuario = await obtener_usuario_web_autenticado(request, db)
+
+        empresa_uuid = usuario.empresa_uuid
+        usuario_id = usuario.id
+
+        if not empresa_uuid:
+            raise HTTPException(
+                status_code=403,
+                detail="El usuario no tiene una empresa asignada"
+            )
+
+        if payload.get("empresa_uuid"):
+            if str(payload["empresa_uuid"]) != str(empresa_uuid):
+                raise HTTPException(
+                    status_code=403,
+                    detail="La empresa enviada no corresponde al usuario autenticado"
+                )
+
+        if payload.get("venta_id"):
+            if str(payload["venta_id"]) != str(venta_id):
+                raise HTTPException(
+                    status_code=400,
+                    detail="El identificador de venta no coincide"
+                )
+
+        items = payload.get("items", [])
+        motivo = str(payload.get("motivo") or "").strip()
+
+        if not isinstance(items, list) or not items:
+            raise HTTPException(
+                status_code=400,
+                detail="No se seleccionaron productos para devolver"
+            )
+
+        await db.execute(text("SELECT 1"))
+
+        etapa = "Consultando y bloqueando la venta"
+
+        venta_resultado = await db.execute(
+            text("""
+                SELECT
+                    id,
+                    empresa_uuid,
+                    cliente_id,
+                    total,
+                    subtotal,
+                    itbis,
+                    descuento_tipo,
+                    descuento_porcentaje,
+                    descuento_monto,
+                    monto_pagado,
+                    monto_pendiente,
+                    tipo_pago,
+                    estado,
+                    fecha
+                FROM ventas
+                WHERE id = :venta_id
+                AND empresa_uuid = :empresa_uuid
+                FOR UPDATE
+            """),
+            {
+                "venta_id": venta_id,
+                "empresa_uuid": empresa_uuid
+            }
+        )
+
+        venta = venta_resultado.mappings().first()
+
+        if not venta:
+            raise HTTPException(
+                status_code=404,
+                detail="La venta no existe"
+            )
+
+        venta = dict(venta)
+
+        if venta["estado"] == "anulada":
+            raise HTTPException(
+                status_code=400,
+                detail="No se puede devolver una venta anulada"
+            )
+
+        etapa = "Validando productos solicitados"
+
+        solicitudes = {}
+
+        for item in items:
+            if not isinstance(item, dict):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Uno de los productos enviados no es válido"
+                )
+
+            detalle_id = item.get("venta_detalle_id") or item.get("id")
+
+            if not detalle_id:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Uno de los productos no tiene venta_detalle_id"
+                )
+
+            try:
+                detalle_id = UUID(str(detalle_id))
+                cantidad = Decimal(str(item.get("cantidad", 0)))
+            except (ValueError, TypeError, ArithmeticError):
+                raise HTTPException(
+                    status_code=400,
+                    detail="La cantidad o el identificador de un producto no son válidos"
+                )
+
+            if not cantidad.is_finite():
+                raise HTTPException(
+                    status_code=400,
+                    detail="La cantidad contiene un valor no válido"
+                )
+
+            if cantidad <= 0:
+                continue
+
+            if detalle_id in solicitudes:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Un detalle de venta solo puede devolverse una vez por operación"
+                )
+
+            solicitudes[detalle_id] = float(cantidad)
+
+        if not solicitudes:
+            raise HTTPException(
+                status_code=400,
+                detail="No hay cantidades válidas para devolver"
+            )
+
+        etapa = "Consultando y bloqueando detalles de la venta"
+
+        detalles_resultado = await db.execute(
+            text("""
+                SELECT
+                    vd.id,
+                    vd.venta_id,
+                    vd.empresa_uuid,
+                    vd.producto_id,
+                    vd.cantidad,
+                    vd.precio_unitario,
+                    vd.descuento_tipo,
+                    vd.descuento_porcentaje,
+                    vd.descuento_monto,
+                    vd.descuentos_promocionales,
+                    vd.tasa_itbis,
+                    vd.subtotal,
+                    vd.descuento_global_asignado,
+                    vd.base_imponible,
+                    vd.itbis,
+                    vd.itbis_neto,
+                    vd.reduccion_itbis,
+                    vd.total,
+                    vd.created_at,
+
+                    COALESCE((
+                        SELECT SUM(dd.cantidad)
+                        FROM devolucion_detalle dd
+                        INNER JOIN devoluciones d
+                            ON d.id = dd.devolucion_id
+                        WHERE dd.venta_detalle_id = vd.id
+                        AND dd.empresa_uuid = vd.empresa_uuid
+                        AND d.estado = 'completada'
+                    ), 0) AS cantidad_devuelta,
+
+                    COALESCE((
+                        SELECT SUM(dd.subtotal)
+                        FROM devolucion_detalle dd
+                        INNER JOIN devoluciones d
+                            ON d.id = dd.devolucion_id
+                        WHERE dd.venta_detalle_id = vd.id
+                        AND dd.empresa_uuid = vd.empresa_uuid
+                        AND d.estado = 'completada'
+                    ), 0) AS subtotal_devuelto,
+
+                    COALESCE((
+                        SELECT SUM(dd.itbis)
+                        FROM devolucion_detalle dd
+                        INNER JOIN devoluciones d
+                            ON d.id = dd.devolucion_id
+                        WHERE dd.venta_detalle_id = vd.id
+                        AND dd.empresa_uuid = vd.empresa_uuid
+                        AND d.estado = 'completada'
+                    ), 0) AS itbis_devuelto,
+
+                    COALESCE((
+                        SELECT SUM(dd.total)
+                        FROM devolucion_detalle dd
+                        INNER JOIN devoluciones d
+                            ON d.id = dd.devolucion_id
+                        WHERE dd.venta_detalle_id = vd.id
+                        AND dd.empresa_uuid = vd.empresa_uuid
+                        AND d.estado = 'completada'
+                    ), 0) AS total_devuelto
+
+                FROM venta_detalle vd
+                WHERE vd.venta_id = :venta_id
+                AND vd.empresa_uuid = :empresa_uuid
+                ORDER BY vd.created_at, vd.id
+                FOR UPDATE
+            """),
+            {
+                "venta_id": venta_id,
+                "empresa_uuid": empresa_uuid
+            }
+        )
+
+        detalles_originales = [
+            dict(d)
+            for d in detalles_resultado.mappings().all()
+        ]
+
+        por_id = {
+            str(d["id"]): d
+            for d in detalles_originales
+        }
+
+        for detalle_id in solicitudes:
+            if str(detalle_id) not in por_id:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"No existe el detalle de venta {detalle_id}"
+                )
+
+        etapa = "Reconstruyendo importes originales"
+
+        importes_originales = reconstruir_importes_originales(
+            venta,
+            detalles_originales
+        )
+
+        importes_por_id = {
+            str(d["id"]): d
+            for d in importes_originales
+        }
+
+        etapa = "Calculando importes de devolución"
+
+        detalles_venta = []
+
+        for detalle_id, cantidad_solicitada in solicitudes.items():
+            detalle = por_id[str(detalle_id)]
+
+            cantidad_disponible = max(
+                numero(detalle["cantidad"]) -
+                numero(detalle["cantidad_devuelta"]),
+                0
+            )
+
+            if cantidad_solicitada > cantidad_disponible + 0.000001:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"No puedes devolver {cantidad_solicitada} unidades. "
+                        f"Solo quedan {cantidad_disponible} disponibles para devolver"
+                    )
+                )
+
+            detalle_calculo = {
+                **importes_por_id[str(detalle_id)],
+                "cantidad_devuelta": detalle["cantidad_devuelta"],
+                "subtotal_devuelto": detalle["subtotal_devuelto"],
+                "itbis_devuelto": detalle["itbis_devuelto"],
+                "total_devuelto": detalle["total_devuelto"]
+            }
+
+            importe = calcular_importe_devolucion(
+                detalle_calculo,
+                cantidad_solicitada
+            )
+
+            detalles_venta.append({
+                "venta_detalle_id": detalle["id"],
+                "producto_id": detalle["producto_id"],
+                "cantidad": cantidad_solicitada,
+                "precio_unitario": numero(detalle["precio_unitario"]),
+                "subtotal": importe["subtotal"],
+                "itbis": importe["itbis"],
+                "total": importe["total"]
+            })
+
+        if not detalles_venta:
+            raise HTTPException(
+                status_code=400,
+                detail="No hay cantidades válidas para devolver"
+            )
+
+        subtotal_total = redondear(
+            sum(d["subtotal"] for d in detalles_venta)
+        )
+
+        itbis_total = redondear(
+            sum(d["itbis"] for d in detalles_venta)
+        )
+
+        total_devolucion = redondear(
+            subtotal_total + itbis_total
+        )
+
+        if total_devolucion <= 0:
+            raise HTTPException(
+                status_code=400,
+                detail="El monto de la devolución debe ser mayor que cero"
+            )
+
+        total_ya_devuelto = redondear(
+            sum(numero(d["total_devuelto"]) for d in detalles_originales)
+        )
+
+        if (
+            total_ya_devuelto + total_devolucion
+            > redondear(venta["total"]) + 0.001
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="Las devoluciones acumuladas excederían el importe original reembolsable de la venta"
+            )
+
+        etapa = "Calculando cantidades devueltas de la venta"
+
+        cantidad_vendida_resultado = await db.execute(
+            text("""
+                SELECT
+                    COUNT(*) AS lineas,
+                    COALESCE(SUM(cantidad), 0) AS cantidad
+                FROM venta_detalle
+                WHERE venta_id = :venta_id
+                AND empresa_uuid = :empresa_uuid
+            """),
+            {
+                "venta_id": venta_id,
+                "empresa_uuid": empresa_uuid
+            }
+        )
+
+        cantidad_venta = numero(
+            cantidad_vendida_resultado.mappings().one()["cantidad"]
+        )
+
+        cantidades_devueltas_resultado = await db.execute(
+            text("""
+                SELECT
+                    COALESCE(SUM(dd.cantidad), 0) AS cantidad
+                FROM devolucion_detalle dd
+                INNER JOIN devoluciones d
+                    ON d.id = dd.devolucion_id
+                WHERE d.venta_id = :venta_id
+                AND d.empresa_uuid = :empresa_uuid
+                AND d.estado = 'completada'
+            """),
+            {
+                "venta_id": venta_id,
+                "empresa_uuid": empresa_uuid
+            }
+        )
+
+        cantidad_ya_devuelta = numero(
+            cantidades_devueltas_resultado.mappings().one()["cantidad"]
+        )
+
+        cantidad_esta_devolucion = sum(
+            d["cantidad"] for d in detalles_venta
+        )
+
+        cantidad_devuelta_final = (
+            cantidad_ya_devuelta + cantidad_esta_devolucion
+        )
+
+        tipo_devolucion = (
+            "total"
+            if (
+                cantidad_venta > 0
+                and cantidad_devuelta_final >= cantidad_venta - 0.000001
+            )
+            else "parcial"
+        )
+
+        devolucion_id = uuid.uuid4()
+
+        etapa = "Calculando importe aplicado al saldo del cliente"
+
+        monto_pendiente = max(
+            numero(venta["monto_pendiente"]),
+            0
+        )
+
+        monto_aplicado_saldo = redondear(
+            min(total_devolucion, monto_pendiente)
+        )
+
+        monto_devuelto_caja = redondear(
+            max(total_devolucion - monto_aplicado_saldo, 0)
+        )
+
+        caja_id = None
+        caja_config_id = None
+
+        caja_recibida = payload.get("caja")
+
+        if caja_recibida:
+            try:
+                caja_config_id = UUID(str(caja_recibida))
+            except (ValueError, TypeError):
+                raise HTTPException(
+                    status_code=400,
+                    detail="El identificador de configuración de caja no es válido"
+                )
+
+            caja_config_resultado = await db.execute(
+                text("""
+                    SELECT id
+                    FROM cajas_config
+                    WHERE id = :caja_config_id
+                    AND empresa_uuid = :empresa_uuid
+                """),
+                {
+                    "caja_config_id": caja_config_id,
+                    "empresa_uuid": empresa_uuid
+                }
+            )
+
+            if not caja_config_resultado.mappings().first():
+                raise HTTPException(
+                    status_code=403,
+                    detail="La configuración de caja no corresponde a la empresa"
+                )
+
+        if monto_devuelto_caja > 0:
+            etapa = "Verificando caja abierta"
+
+            caja_resultado = await db.execute(
+                text("""
+                    SELECT id, caja_config_id
+                    FROM cajas
+                    WHERE usuario_id = :usuario_id
+                    AND empresa_uuid = :empresa_uuid
+                    AND estado = 'abierta'
+                    ORDER BY fecha_apertura DESC
+                    LIMIT 1
+                    FOR UPDATE
+                """),
+                {
+                    "usuario_id": usuario_id,
+                    "empresa_uuid": empresa_uuid
+                }
+            )
+
+            caja = caja_resultado.mappings().first()
+
+            if not caja:
+                raise HTTPException(
+                    status_code=400,
+                    detail="El usuario no tiene una caja abierta para registrar la devolución"
+                )
+
+            caja_id = caja["id"]
+
+            if caja_config_id and caja_config_id != caja["caja_config_id"]:
+                raise HTTPException(
+                    status_code=400,
+                    detail="La configuración de caja enviada no coincide con la caja abierta"
+                )
+
+            caja_config_id = caja["caja_config_id"]
+
+        etapa = "Registrando encabezado de devolución"
+
+        sync_cursor = await obtener_siguiente_devoluciones_cursor(
+            db,
+            empresa_uuid
+        )
+
+        await db.execute(
+            text("""
+                INSERT INTO devoluciones (
+                    id,
+                    empresa_uuid,
+                    venta_id,
+                    cliente_id,
+                    caja,
+                    ncf,
+                    ncf_modificado,
+                    fecha,
+                    tipo,
+                    subtotal,
+                    itbis,
+                    total,
+                    motivo,
+                    estado,
+                    usuario_id,
+                    sync_status,
+                    sync_cursor
+                )
+                VALUES (
+                    :id,
+                    :empresa_uuid,
+                    :venta_id,
+                    :cliente_id,
+                    :caja,
+                    NULL,
+                    NULL,
+                    NOW(),
+                    :tipo,
+                    :subtotal,
+                    :itbis,
+                    :total,
+                    :motivo,
+                    'completada',
+                    :usuario_id,
+                    'synced',
+                    :sync_cursor
+                )
+            """),
+            {
+                "id": devolucion_id,
+                "empresa_uuid": empresa_uuid,
+                "venta_id": venta_id,
+                "cliente_id": venta["cliente_id"],
+                "caja": caja_config_id,
+                "tipo": tipo_devolucion,
+                "subtotal": subtotal_total,
+                "itbis": itbis_total,
+                "total": total_devolucion,
+                "motivo": motivo or None,
+                "usuario_id": usuario_id,
+                "sync_cursor": sync_cursor
+            }
+        )
+
+        detalles_creados = 0
+
+        for detalle in detalles_venta:
+            etapa = (
+                f"Registrando detalle e inventario del producto "
+                f"{detalle['producto_id']}"
+            )
+
+            detalle_devolucion_id = uuid.uuid4()
+
+            detalle_cursor = (
+                await obtener_siguiente_devolucion_detalle_cursor(
+                    db,
+                    empresa_uuid
+                )
+            )
+
+            await db.execute(
+                text("""
+                    INSERT INTO devolucion_detalle (
+                        id,
+                        empresa_uuid,
+                        devolucion_id,
+                        venta_detalle_id,
+                        producto_id,
+                        cantidad,
+                        precio_unitario,
+                        subtotal,
+                        itbis,
+                        total,
+                        sync_status,
+                        sync_cursor
+                    )
+                    VALUES (
+                        :id,
+                        :empresa_uuid,
+                        :devolucion_id,
+                        :venta_detalle_id,
+                        :producto_id,
+                        :cantidad,
+                        :precio_unitario,
+                        :subtotal,
+                        :itbis,
+                        :total,
+                        'synced',
+                        :sync_cursor
+                    )
+                """),
+                {
+                    "id": detalle_devolucion_id,
+                    "empresa_uuid": empresa_uuid,
+                    "devolucion_id": devolucion_id,
+                    "venta_detalle_id": detalle["venta_detalle_id"],
+                    "producto_id": detalle["producto_id"],
+                    "cantidad": detalle["cantidad"],
+                    "precio_unitario": detalle["precio_unitario"],
+                    "subtotal": detalle["subtotal"],
+                    "itbis": detalle["itbis"],
+                    "total": detalle["total"],
+                    "sync_cursor": detalle_cursor
+                }
+            )
+
+            detalles_creados += 1
+
+            etapa = "Consultando y bloqueando stock del producto"
+
+            stock_resultado = await db.execute(
+                text("""
+                    SELECT stock
+                    FROM productos
+                    WHERE id = :producto_id
+                    AND empresa_uuid = :empresa_uuid
+                    FOR UPDATE
+                """),
+                {
+                    "producto_id": detalle["producto_id"],
+                    "empresa_uuid": empresa_uuid
+                }
+            )
+
+            producto = stock_resultado.mappings().first()
+
+            if not producto:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"No existe el producto {detalle['producto_id']}"
+                )
+
+            cantidad_devuelta = Decimal(str(detalle["cantidad"]))
+
+            stock_antes = Decimal(str(producto["stock"] or 0))
+            stock_despues = stock_antes + cantidad_devuelta
+
+            etapa = "Actualizando inventario"
+
+            await db.execute(
+                text("""
+                    UPDATE productos
+                    SET
+                        stock = :stock,
+                        updated_at = NOW()
+                    WHERE id = :producto_id
+                    AND empresa_uuid = :empresa_uuid
+                """),
+                {
+                    "stock": stock_despues,
+                    "producto_id": detalle["producto_id"],
+                    "empresa_uuid": empresa_uuid
+                }
+            )
+
+            movimiento_id = uuid.uuid4()
+            operacion_id = uuid.uuid4()
+
+            etapa = "Generando cursor de historial de inventario"
+
+            resultado_cursor = await db.execute(
+                text("""
+                    INSERT INTO empresa_sync_counters (
+                        empresa_uuid,
+                        historial_stock_cursor
+                    )
+                    VALUES (
+                        :empresa_uuid,
+                        1
+                    )
+                    ON CONFLICT (empresa_uuid)
+                    DO UPDATE SET
+                        historial_stock_cursor =
+                            empresa_sync_counters.historial_stock_cursor + 1
+                    RETURNING historial_stock_cursor
+                """),
+                {
+                    "empresa_uuid": empresa_uuid
+                }
+            )
+
+            historial_cursor = resultado_cursor.scalar_one()
+
+            etapa = "Registrando historial de inventario"
+
+            await db.execute(
+                text("""
+                    INSERT INTO historial_stock (
+                        movimiento_id,
+                        operacion_id,
+                        empresa_uuid,
+                        producto_id,
+                        tipo_movimiento,
+                        cantidad,
+                        stock_antes,
+                        stock_despues,
+                        referencia,
+                        usuario_id,
+                        sync_cursor
+                    )
+                    VALUES (
+                        :movimiento_id,
+                        :operacion_id,
+                        :empresa_uuid,
+                        :producto_id,
+                        'entrada',
+                        :cantidad,
+                        :stock_antes,
+                        :stock_despues,
+                        :referencia,
+                        :usuario_id,
+                        :sync_cursor
+                    )
+                """),
+                {
+                    "movimiento_id": movimiento_id,
+                    "operacion_id": operacion_id,
+                    "empresa_uuid": empresa_uuid,
+                    "producto_id": detalle["producto_id"],
+                    "cantidad": cantidad_devuelta,
+                    "stock_antes": stock_antes,
+                    "stock_despues": stock_despues,
+                    "referencia": (
+                        f"Devolución #{str(devolucion_id)[-6:]} "
+                        f"- Venta #{str(venta_id)[-6:]}"
+                    ),
+                    "usuario_id": usuario_id,
+                    "sync_cursor": historial_cursor
+                }
+            )
+
+        if monto_aplicado_saldo > 0 and venta["cliente_id"]:
+            etapa = "Actualizando balance del cliente"
+
+            await db.execute(
+                text("""
+                    UPDATE clientes
+                    SET
+                        balance = GREATEST(
+                            COALESCE(balance, 0) - :monto,
+                            0
+                        ),
+                        estado_credito = CASE
+                            WHEN GREATEST(
+                                COALESCE(balance, 0) - :monto,
+                                0
+                            ) > 0
+                            THEN 'pendiente'
+                            ELSE 'al_dia'
+                        END,
+                        updated_at = NOW()
+                    WHERE id = :cliente_id
+                    AND empresa_uuid = :empresa_uuid
+                """),
+                {
+                    "monto": monto_aplicado_saldo,
+                    "cliente_id": venta["cliente_id"],
+                    "empresa_uuid": empresa_uuid
+                }
+            )
+
+        if monto_devuelto_caja > 0:
+            etapa = "Registrando movimiento de caja"
+
+            movimiento_resultado = await db.execute(
+                text("""
+                    INSERT INTO caja_movimientos (
+                        empresa_uuid,
+                        caja_id,
+                        usuario_id,
+                        venta_id,
+                        tipo,
+                        monto,
+                        descripcion,
+                        requiere_autorizacion,
+                        estado_autorizacion,
+                        sync_status
+                    )
+                    VALUES (
+                        :empresa_uuid,
+                        :caja_id,
+                        :usuario_id,
+                        :venta_id,
+                        'devolucion',
+                        :monto,
+                        :descripcion,
+                        FALSE,
+                        'no_requiere',
+                        'synced'
+                    )
+                    RETURNING id
+                """),
+                {
+                    "empresa_uuid": empresa_uuid,
+                    "caja_id": caja_id,
+                    "usuario_id": usuario_id,
+                    "venta_id": venta_id,
+                    "monto": monto_devuelto_caja,
+                    "descripcion": (
+                        f"Devolución #{str(devolucion_id)[-6:]} "
+                        f"- Venta #{str(venta_id)[-6:]}"
+                    )
+                }
+            )
+
+            movimiento_caja = movimiento_resultado.mappings().first()
+
+            if not movimiento_caja:
+                raise ValueError(
+                    "No se pudo registrar el movimiento de caja"
+                )
+
+        etapa = "Confirmando transacción"
+
+        await db.commit()
+
+        print(
+            "DEVOLUCIÓN PROCESADA CORRECTAMENTE:",
+            {
+                "devolucion_id": str(devolucion_id),
+                "venta_id": str(venta_id),
+                "usuario_id": str(usuario_id),
+                "empresa_uuid": str(empresa_uuid),
+                "tipo": tipo_devolucion,
+                "subtotal": subtotal_total,
+                "itbis": itbis_total,
+                "total": total_devolucion,
+                "monto_aplicado_saldo": monto_aplicado_saldo,
+                "monto_devuelto_caja": monto_devuelto_caja,
+                "detalles_creados": detalles_creados
+            }
+        )
+
+        return {
+            "ok": True,
+            "message": "Devolución creada correctamente",
+            "devolucion_id": str(devolucion_id),
+            "venta_id": str(venta_id),
+            "tipo": tipo_devolucion,
+            "subtotal": subtotal_total,
+            "itbis": itbis_total,
+            "total": total_devolucion,
+            "monto_aplicado_saldo": monto_aplicado_saldo,
+            "monto_devuelto_caja": monto_devuelto_caja,
+            "detalles_creados": detalles_creados
+        }
+
+    except HTTPException:
+        await db.rollback()
+        raise
+
+    except Exception as e:
+        await db.rollback()
+
+        print(
+            "ERROR CREANDO DEVOLUCIÓN:",
+            {
+                "etapa": etapa,
+                "venta_id": str(venta_id),
+                "usuario_id": str(usuario_id) if usuario_id else None,
+                "empresa_uuid": str(empresa_uuid) if empresa_uuid else None,
+                "error": str(e)
+            }
+        )
+
+        raise HTTPException(
+            status_code=500,
+            detail=f"No se pudo crear la devolución durante la etapa: {etapa}"
+        )
+
+
+""" DESCUENTOS """
+
+@app.post("/descuentos")
+async def crear_descuento(
+    request: Request,
+    db: AsyncSession = Depends(get_db)
+):
+    try:
+        usuario = await obtener_usuario_web_autenticado(request, db)
+        empresa_uuid = str(usuario.empresa_uuid)
+
+        datos = await request.json()
+
+        if not isinstance(datos, dict):
+            raise ValueError("Los datos del descuento no son válidos")
+
+        nombre = str(datos.get("nombre") or "").strip()
+        tipo = datos.get("tipo")
+        aplicar_a = datos.get("aplicar_a")
+
+        try:
+            valor = Decimal(str(datos.get("valor")))
+        except (InvalidOperation, TypeError, ValueError):
+            raise ValueError("El valor del descuento no es válido")
+
+        usar_condiciones = bool(datos.get("usar_condiciones", False))
+        operador_condiciones = datos.get("operador_condiciones", "AND")
+        activo = datos.get("activo") is not False
+
+        usar_producto_beneficiario = bool(
+            datos.get("usar_producto_beneficiario", False)
+        )
+
+        aplicar_a_todas_unidades_beneficiario = (
+            usar_producto_beneficiario
+            and bool(datos.get("aplicar_a_todas_unidades_beneficiario", False))
+        )
+
+        beneficiario_tipo = (
+            datos.get("beneficiario_tipo")
+            if usar_producto_beneficiario
+            else None
+        )
+
+        beneficiario_valor = (
+            datos.get("beneficiario_valor")
+            if usar_producto_beneficiario
+            else None
+        )
+
+        se_repite = bool(datos.get("se_repite", False))
+
+        productos = datos.get("productos") or []
+        clientes = datos.get("clientes") or []
+        condiciones = datos.get("condiciones") or []
+        dias = datos.get("dias") or []
+
+        if not all(isinstance(x, list) for x in [
+            productos, clientes, condiciones, dias
+        ]):
+            raise ValueError("Las listas del descuento no son válidas")
+
+        def normalizar_uuid(valor_id, etiqueta):
+            try:
+                return UUID(str(valor_id))
+            except (ValueError, TypeError, AttributeError):
+                raise ValueError(f"{etiqueta} no es válido")
+
+        def normalizar_fecha(valor_fecha, etiqueta):
+            if valor_fecha is None or valor_fecha == "":
+                return None
+
+            if not isinstance(valor_fecha, str):
+                raise ValueError(f"{etiqueta} debe ser una fecha válida")
+
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", valor_fecha):
+                raise ValueError(f"{etiqueta} debe ser una fecha válida")
+
+            try:
+                return date.fromisoformat(valor_fecha)
+            except ValueError:
+                raise ValueError(f"{etiqueta} debe ser una fecha válida")
+
+        fecha_inicio = normalizar_fecha(
+            datos.get("fecha_inicio"),
+            "La fecha de inicio"
+        )
+
+        fecha_fin = normalizar_fecha(
+            datos.get("fecha_fin"),
+            "La fecha de finalización"
+        )
+
+        if not nombre:
+            raise ValueError("El nombre del descuento es obligatorio")
+
+        if tipo not in {"porcentaje", "monto_fijo"}:
+            raise ValueError("El tipo de descuento no es válido")
+
+        if not valor.is_finite() or valor <= 0:
+            raise ValueError("El valor debe ser mayor que cero")
+
+        if tipo == "porcentaje" and valor > 100:
+            raise ValueError("El porcentaje no puede ser mayor que 100")
+
+        if aplicar_a not in {"venta", "productos"}:
+            raise ValueError("Debe indicar dónde aplicar el descuento")
+
+        if aplicar_a == "productos" and not productos:
+            raise ValueError("Seleccione al menos un producto")
+
+        if operador_condiciones not in {"AND", "OR"}:
+            raise ValueError("El operador de condiciones no es válido")
+
+        if fecha_inicio and fecha_fin and fecha_fin < fecha_inicio:
+            raise ValueError(
+                "La fecha de finalización no puede ser anterior a la fecha de inicio"
+            )
+
+        if usar_condiciones and not condiciones:
+            raise ValueError(
+                "Agregue al menos una condición o desactive las condiciones"
+            )
+
+        if usar_producto_beneficiario:
+            if beneficiario_tipo not in {"menor_precio", "mayor_precio"}:
+                raise ValueError("El producto beneficiario no es válido")
+
+            if beneficiario_valor is not None:
+                try:
+                    beneficiario_valor = Decimal(str(beneficiario_valor))
+                except (InvalidOperation, TypeError, ValueError):
+                    raise ValueError(
+                        "El valor del producto beneficiario no es válido"
+                    )
+
+                if not beneficiario_valor.is_finite() or beneficiario_valor < 0:
+                    raise ValueError(
+                        "El valor del producto beneficiario no es válido"
+                    )
+
+        producto_ids = []
+
+        for item in productos:
+            if not isinstance(item, dict):
+                raise ValueError("Un producto seleccionado no es válido")
+
+            producto_ids.append(
+                normalizar_uuid(
+                    item.get("producto_id"),
+                    "Un producto"
+                )
+            )
+
+        cliente_ids = []
+
+        for item in clientes:
+            if not isinstance(item, dict):
+                raise ValueError("Un cliente seleccionado no es válido")
+
+            cliente_ids.append(
+                normalizar_uuid(
+                    item.get("cliente_id"),
+                    "Un cliente"
+                )
+            )
+
+        if len(set(producto_ids)) != len(producto_ids):
+            raise ValueError("No se permiten productos duplicados")
+
+        if len(set(cliente_ids)) != len(cliente_ids):
+            raise ValueError("No se permiten clientes duplicados")
+
+        dias_unicos = []
+
+        for item in dias:
+            dia = item.get("dia") if isinstance(item, dict) else item
+
+            try:
+                dia = int(dia)
+            except (TypeError, ValueError):
+                raise ValueError("Los días seleccionados no son válidos")
+
+            if dia < 0 or dia > 6:
+                raise ValueError("Los días seleccionados no son válidos")
+
+            if dia in dias_unicos:
+                raise ValueError("No se permiten días duplicados")
+
+            dias_unicos.append(dia)
+
+        tipos_condicion = {
+            "cantidad",
+            "cantidad_productos_diferentes",
+            "importe",
+            "cliente",
+            "forma_pago",
+            "dia_semana",
+            "horario"
+        }
+
+        operadores_validos = {
+            "minimo",
+            "maximo",
+            "exacto",
+            "rango",
+            "igual"
+        }
+
+        condiciones_normalizadas = []
+
+        for condicion in condiciones:
+            if not isinstance(condicion, dict):
+                raise ValueError("Una condición no es válida")
+
+            condicion = dict(condicion)
+
+            if condicion.get("tipo") not in tipos_condicion:
+                raise ValueError("Una condición no es válida")
+
+            if condicion.get("operador") not in operadores_validos:
+                raise ValueError("El operador de una condición no es válido")
+
+            condicion["producto_id"] = (
+                normalizar_uuid(
+                    condicion["producto_id"],
+                    "El producto de la condición"
+                )
+                if condicion.get("producto_id")
+                else None
+            )
+
+            condicion["cliente_id"] = (
+                normalizar_uuid(
+                    condicion["cliente_id"],
+                    "El cliente de la condición"
+                )
+                if condicion.get("cliente_id")
+                else None
+            )
+
+            condicion["metodo_pago_id"] = (
+                normalizar_uuid(
+                    condicion["metodo_pago_id"],
+                    "La forma de pago"
+                )
+                if condicion.get("metodo_pago_id")
+                else None
+            )
+
+            if condicion["tipo"] in {
+                "cantidad",
+                "cantidad_productos_diferentes",
+                "importe"
+            }:
+                try:
+                    valor_condicion = Decimal(
+                        str(condicion.get("valor_numero"))
+                    )
+                except (InvalidOperation, TypeError, ValueError):
+                    raise ValueError(
+                        "El valor numérico de una condición no es válido"
+                    )
+
+                if not valor_condicion.is_finite() or valor_condicion < 0:
+                    raise ValueError(
+                        "El valor numérico de una condición no es válido"
+                    )
+
+                condicion["valor_numero"] = valor_condicion
+
+                if condicion["operador"] == "rango":
+                    try:
+                        segundo_valor = Decimal(
+                            str(condicion.get("valor_numero_2"))
+                        )
+                    except (InvalidOperation, TypeError, ValueError):
+                        raise ValueError(
+                            "El rango de una condición no es válido"
+                        )
+
+                    if (
+                        not segundo_valor.is_finite()
+                        or segundo_valor < valor_condicion
+                    ):
+                        raise ValueError(
+                            "El rango de una condición no es válido"
+                        )
+
+                    condicion["valor_numero_2"] = segundo_valor
+
+            if condicion["tipo"] == "cliente" and not condicion["cliente_id"]:
+                raise ValueError("Seleccione el cliente de la condición")
+
+            if (
+                condicion["tipo"] == "forma_pago"
+                and not condicion["metodo_pago_id"]
+            ):
+                raise ValueError(
+                    "Seleccione la forma de pago de la condición"
+                )
+
+            if condicion["tipo"] == "horario":
+                if (
+                    not re.fullmatch(
+                        r"([01]\d|2[0-3]):[0-5]\d",
+                        condicion.get("valor_texto") or ""
+                    )
+                    or not re.fullmatch(
+                        r"([01]\d|2[0-3]):[0-5]\d",
+                        condicion.get("valor_texto_2") or ""
+                    )
+                ):
+                    raise ValueError(
+                        "El horario de una condición no es válido"
+                    )
+
+            condiciones_normalizadas.append(condicion)
+
+        if (
+            usar_condiciones
+            and any(
+                c["tipo"] == "dia_semana"
+                for c in condiciones_normalizadas
+            )
+            and not dias_unicos
+        ):
+            raise ValueError(
+                "Seleccione al menos un día para la condición"
+            )
+
+        async def validar_referencias_empresa(
+            tabla,
+            ids,
+            etiqueta,
+            tiene_borrado=True
+        ):
+            if not ids:
+                return
+
+            condicion_borrado = (
+                "AND deleted_at IS NULL"
+                if tiene_borrado
+                else "AND activo = TRUE"
+            )
+
+            resultado = await db.execute(
+                text(f"""
+                    SELECT id::text
+                    FROM {tabla}
+                    WHERE empresa_uuid = :empresa_uuid
+                      AND id::text = ANY(:ids)
+                      {condicion_borrado}
+                """),
+                {
+                    "empresa_uuid": empresa_uuid,
+                    "ids": [str(x) for x in set(ids)]
+                }
+            )
+
+            encontrados = {
+                row[0]
+                for row in resultado.fetchall()
+            }
+
+            if len(encontrados) != len(set(str(x) for x in ids)):
+                raise ValueError(
+                    f"Una referencia de {etiqueta} no pertenece a la empresa activa"
+                )
+
+        productos_referencia = list(producto_ids)
+        clientes_referencia = list(cliente_ids)
+        metodos_pago_referencia = []
+
+        for condicion in condiciones_normalizadas:
+            if condicion["producto_id"]:
+                productos_referencia.append(condicion["producto_id"])
+
+            if condicion["cliente_id"]:
+                clientes_referencia.append(condicion["cliente_id"])
+
+            if condicion["metodo_pago_id"]:
+                metodos_pago_referencia.append(condicion["metodo_pago_id"])
+
+        await validar_referencias_empresa(
+            "productos",
+            productos_referencia,
+            "productos"
+        )
+
+        await validar_referencias_empresa(
+            "clientes",
+            clientes_referencia,
+            "clientes"
+        )
+
+        await validar_referencias_empresa(
+            "metodos_pago",
+            metodos_pago_referencia,
+            "formas de pago",
+            False
+        )
+
+        descuento_id = uuid.uuid4()
+
+        descuento_cursor = await obtener_siguiente_descuentos_cursor(
+            db,
+            empresa_uuid
+        )
+
+        descuento = Descuento(
+            id=descuento_id,
+            empresa_uuid=empresa_uuid,
+            nombre=nombre,
+            tipo=tipo,
+            valor=valor,
+            aplicar_a=aplicar_a,
+            usar_condiciones=usar_condiciones,
+            operador_condiciones=operador_condiciones,
+            fecha_inicio=fecha_inicio,
+            fecha_fin=fecha_fin,
+            activo=activo,
+            usar_producto_beneficiario=usar_producto_beneficiario,
+            aplicar_a_todas_unidades_beneficiario=(
+                aplicar_a_todas_unidades_beneficiario
+            ),
+            beneficiario_tipo=beneficiario_tipo,
+            beneficiario_valor=beneficiario_valor,
+            se_repite=se_repite,
+            sync_status="synced",
+            version=1,
+            sync_cursor=descuento_cursor
+        )
+
+        db.add(descuento)
+        await db.flush()
+
+        productos_creados = []
+        clientes_creados = []
+        condiciones_creadas = []
+        dias_creados = []
+
+        for producto_id in producto_ids:
+            producto_cursor = (
+                await obtener_siguiente_descuento_productos_cursor(
+                    db,
+                    empresa_uuid
+                )
+            )
+
+            producto = DescuentoProducto(
+                id=uuid.uuid4(),
+                empresa_uuid=empresa_uuid,
+                descuento_id=descuento_id,
+                producto_id=producto_id,
+                sync_status="synced",
+                version=1,
+                sync_cursor=producto_cursor
+            )
+
+            db.add(producto)
+
+            productos_creados.append(producto)
+
+        for cliente_id in cliente_ids:
+            cliente_cursor = (
+                await obtener_siguiente_descuento_clientes_cursor(
+                    db,
+                    empresa_uuid
+                )
+            )
+
+            cliente = DescuentoCliente(
+                id=uuid.uuid4(),
+                empresa_uuid=empresa_uuid,
+                descuento_id=descuento_id,
+                cliente_id=cliente_id,
+                sync_status="synced",
+                version=1,
+                sync_cursor=cliente_cursor
+            )
+
+            db.add(cliente)
+
+            clientes_creados.append(cliente)
+
+        for condicion in condiciones_normalizadas:
+            condicion_cursor = (
+                await obtener_siguiente_descuento_condiciones_cursor(
+                    db,
+                    empresa_uuid
+                )
+            )
+
+            condicion_creada = DescuentoCondicion(
+                id=uuid.uuid4(),
+                empresa_uuid=empresa_uuid,
+                descuento_id=descuento_id,
+                tipo=condicion["tipo"],
+                operador=condicion["operador"],
+                valor_numero=condicion.get("valor_numero"),
+                valor_numero_2=condicion.get("valor_numero_2"),
+                valor_texto=condicion.get("valor_texto"),
+                valor_texto_2=condicion.get("valor_texto_2"),
+                producto_id=condicion.get("producto_id"),
+                cliente_id=condicion.get("cliente_id"),
+                metodo_pago_id=condicion.get("metodo_pago_id"),
+                sync_status="synced",
+                version=1,
+                sync_cursor=condicion_cursor
+            )
+
+            db.add(condicion_creada)
+
+            condiciones_creadas.append(condicion_creada)
+
+        for dia in dias_unicos:
+            dia_cursor = await obtener_siguiente_descuento_dias_cursor(
+                db,
+                empresa_uuid
+            )
+
+            dia_creado = DescuentoDia(
+                id=uuid.uuid4(),
+                empresa_uuid=empresa_uuid,
+                descuento_id=descuento_id,
+                dia=dia,
+                sync_status="synced",
+                version=1,
+                sync_cursor=dia_cursor
+            )
+
+            db.add(dia_creado)
+
+            dias_creados.append(dia_creado)
+
+        await db.flush()
+        await db.commit()
+
+        logger.info(
+            "DESCUENTO CREADO CORRECTAMENTE: %s",
+            {
+                "id": str(descuento_id),
+                "empresa_uuid": empresa_uuid,
+                "productos": len(productos_creados),
+                "clientes": len(clientes_creados),
+                "condiciones": len(condiciones_creadas),
+                "dias": len(dias_creados),
+                "sync_cursor": descuento_cursor
+            }
+        )
+
+        return {
+            "ok": True,
+            "message": "Descuento creado correctamente",
+            "data": {
+                "id": str(descuento_id),
+                "empresa_uuid": empresa_uuid,
+                "nombre": nombre,
+                "tipo": tipo,
+                "valor": str(valor),
+                "aplicar_a": aplicar_a,
+                "usar_condiciones": usar_condiciones,
+                "operador_condiciones": operador_condiciones,
+                "fecha_inicio": (
+                    fecha_inicio.isoformat()
+                    if fecha_inicio
+                    else None
+                ),
+                "fecha_fin": (
+                    fecha_fin.isoformat()
+                    if fecha_fin
+                    else None
+                ),
+                "activo": activo,
+                "usar_producto_beneficiario": usar_producto_beneficiario,
+                "aplicar_a_todas_unidades_beneficiario": (
+                    aplicar_a_todas_unidades_beneficiario
+                ),
+                "beneficiario_tipo": beneficiario_tipo,
+                "beneficiario_valor": (
+                    str(beneficiario_valor)
+                    if beneficiario_valor is not None
+                    else None
+                ),
+                "se_repite": se_repite,
+                "sync_status": "synced",
+                "sync_cursor": descuento_cursor,
+                "productos": [
+                    {
+                        "id": str(item.id),
+                        "producto_id": str(item.producto_id),
+                        "sync_cursor": item.sync_cursor
+                    }
+                    for item in productos_creados
+                ],
+                "clientes": [
+                    {
+                        "id": str(item.id),
+                        "cliente_id": str(item.cliente_id),
+                        "sync_cursor": item.sync_cursor
+                    }
+                    for item in clientes_creados
+                ],
+                "condiciones": [
+                    {
+                        "id": str(item.id),
+                        "tipo": item.tipo,
+                        "operador": item.operador,
+                        "valor_numero": (
+                            str(item.valor_numero)
+                            if item.valor_numero is not None
+                            else None
+                        ),
+                        "valor_numero_2": (
+                            str(item.valor_numero_2)
+                            if item.valor_numero_2 is not None
+                            else None
+                        ),
+                        "valor_texto": item.valor_texto,
+                        "valor_texto_2": item.valor_texto_2,
+                        "producto_id": (
+                            str(item.producto_id)
+                            if item.producto_id
+                            else None
+                        ),
+                        "cliente_id": (
+                            str(item.cliente_id)
+                            if item.cliente_id
+                            else None
+                        ),
+                        "metodo_pago_id": (
+                            str(item.metodo_pago_id)
+                            if item.metodo_pago_id
+                            else None
+                        ),
+                        "sync_cursor": item.sync_cursor
+                    }
+                    for item in condiciones_creadas
+                ],
+                "dias": [
+                    {
+                        "id": str(item.id),
+                        "dia": item.dia,
+                        "sync_cursor": item.sync_cursor
+                    }
+                    for item in dias_creados
+                ]
+            }
+        }
+
+    except HTTPException:
+        await db.rollback()
+        raise
+
+    except ValueError as error:
+        await db.rollback()
+
+        raise HTTPException(
+            status_code=400,
+            detail=str(error)
+        )
+
+    except Exception:
+        await db.rollback()
+
+        logger.exception("ERROR CREANDO DESCUENTO")
+
+        raise HTTPException(
+            status_code=500,
+            detail="Error interno al crear el descuento"
+        )
+        
+""" CAJAS ACTUAL """
+
+@app.get("/cajas/actual")
+async def obtener_caja_actual(
+    request: Request,
+    db: AsyncSession = Depends(get_db)
+):
+    try:
+        usuario = await obtener_usuario_web_autenticado(request, db)
+
+        empresa_uuid = usuario.empresa_uuid
+        usuario_id = usuario.id
+
+        if not empresa_uuid:
+            raise HTTPException(
+                status_code=403,
+                detail="El usuario no tiene una empresa asignada"
+            )
+
+        q = await db.execute(
+            select(Caja)
+            .where(
+                Caja.usuario_id == usuario_id,
+                Caja.empresa_uuid == empresa_uuid,
+                Caja.estado == "abierta"
+            )
+            .order_by(Caja.fecha_apertura.desc())
+            .limit(1)
+        )
+
+        caja = q.scalar_one_or_none()
+
+        if not caja:
+            return {
+                "ok": True,
+                "data": None
+            }
+
+        q_config = await db.execute(
+            select(CajaConfig).where(
+                CajaConfig.id == caja.caja_config_id,
+                CajaConfig.empresa_uuid == empresa_uuid
+            )
+        )
+
+        caja_config = q_config.scalar_one_or_none()
+
+        q_usuario = await db.execute(
+            select(User).where(
+                User.id == caja.usuario_id,
+                User.empresa_uuid == empresa_uuid
+            )
+        )
+
+        usuario_caja = q_usuario.scalar_one_or_none()
+
+        if not caja_config or not usuario_caja:
+            raise HTTPException(
+                status_code=404,
+                detail="No se encontró la configuración de la caja o el usuario"
+            )
+
+        q_movimientos = await db.execute(
+            select(
+                CajaMovimiento.tipo,
+                func.coalesce(func.sum(CajaMovimiento.monto), 0)
+            )
+            .where(
+                CajaMovimiento.caja_id == caja.id,
+                CajaMovimiento.empresa_uuid == empresa_uuid,
+                CajaMovimiento.estado_autorizacion.in_([
+                    "no_requiere",
+                    "aprobado"
+                ])
+            )
+            .group_by(CajaMovimiento.tipo)
+        )
+
+        totales = {
+            tipo: Decimal(str(monto or 0))
+            for tipo, monto in q_movimientos.all()
+        }
+
+        total_ventas = totales.get("venta", Decimal("0"))
+        total_ingresos = totales.get("ingreso", Decimal("0"))
+        total_devoluciones = totales.get("devolucion", Decimal("0"))
+        total_egresos = totales.get("egreso", Decimal("0"))
+
+        monto_inicial = Decimal(str(caja.monto_inicial or 0))
+
+        monto_esperado = (
+            monto_inicial
+            + total_ventas
+            + total_ingresos
+            - total_devoluciones
+            - total_egresos
+        )
+
+        return {
+            "ok": True,
+            "data": {
+                "id": str(caja.id),
+                "usuario_id": str(caja.usuario_id),
+                "caja_config_id": str(caja.caja_config_id),
+                "monto_inicial": float(monto_inicial),
+                "fecha_apertura": caja.fecha_apertura,
+                "fecha_cierre": caja.fecha_cierre,
+                "estado": caja.estado,
+
+                "caja_nombre": caja_config.nombre,
+                "caja_activa": caja_config.activa,
+                "usuario_nombre": usuario_caja.nombre,
+
+                "total_ventas": float(total_ventas),
+                "total_ingresos": float(total_ingresos),
+                "total_devoluciones": float(total_devoluciones),
+                "total_egresos": float(total_egresos),
+
+                "monto_esperado": float(monto_esperado)
+            }
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as e:
+        print("ERROR OBTENIENDO CAJA ACTUAL:", str(e))
+
+        raise HTTPException(
+            status_code=500,
+            detail="Error interno al obtener la caja actual"
+        )
