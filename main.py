@@ -30798,7 +30798,7 @@ async def cargar_cajas(
             detail="Error interno al cargar las cajas"
         )
 
-        
+ 
 """ CAJAS CONFIGURACIONES """
 
 
@@ -31119,3 +31119,214 @@ async def obtener_historial_cajas(
         "porPagina": porPagina,
         "totalPaginas": (total + porPagina - 1) // porPagina
     }
+
+
+@app.get("/cajas/movimientos/cargar")
+async def cargar_movimientos_cajas(
+    request: Request,
+    caja_id: Optional[UUID] = None,
+    tipo: str = "Todos",
+    estado: str = "Todos",
+    ordenar: str = "reciente",
+    pagina: int = 1,
+    porPagina: int = 10,
+    db: AsyncSession = Depends(get_db)
+):
+    try:
+        usuario = await obtener_usuario_web_autenticado(request, db)
+
+        empresa_uuid = usuario.empresa_uuid
+
+        if not empresa_uuid:
+            raise HTTPException(
+                status_code=403,
+                detail="El usuario no tiene una empresa asignada"
+            )
+
+        pagina = max(1, pagina)
+        porPagina = max(1, min(porPagina, 100))
+
+        # =========================
+        # FILTROS
+        # =========================
+
+        condiciones = [
+            "cm.empresa_uuid = :empresa_uuid"
+        ]
+
+        params = {
+            "empresa_uuid": empresa_uuid
+        }
+
+        if caja_id:
+            condiciones.append("cm.caja_id = :caja_id")
+            params["caja_id"] = caja_id
+
+        if tipo != "Todos":
+            condiciones.append("cm.tipo = :tipo")
+            params["tipo"] = tipo
+
+        if estado == "Pendientes":
+            condiciones.append(
+                "cm.estado_autorizacion = 'pendiente'"
+            )
+
+        elif estado == "Aprobados":
+            condiciones.append(
+                "cm.estado_autorizacion = 'aprobado'"
+            )
+
+        elif estado == "Rechazados":
+            condiciones.append(
+                "cm.estado_autorizacion IN ('rechazada', 'rechazado')"
+            )
+
+        where_sql = " AND ".join(condiciones)
+
+        # =========================
+        # ORDENAMIENTO
+        # =========================
+
+        ordenamientos = {
+            "reciente": """
+                cm.created_at DESC,
+                cm.id DESC
+            """,
+
+            "antiguo": """
+                cm.created_at ASC,
+                cm.id ASC
+            """,
+
+            "monto-desc": """
+                cm.monto DESC,
+                cm.created_at DESC
+            """,
+
+            "monto-asc": """
+                cm.monto ASC,
+                cm.created_at DESC
+            """
+        }
+
+        order_by = ordenamientos.get(
+            ordenar,
+            ordenamientos["reciente"]
+        )
+
+        # =========================
+        # TOTAL
+        # =========================
+
+        count_query = text(f"""
+            SELECT COUNT(*)
+            FROM caja_movimientos cm
+            WHERE {where_sql}
+        """)
+
+        count_result = await db.execute(
+            count_query,
+            params
+        )
+
+        total = count_result.scalar() or 0
+
+        # =========================
+        # PAGINACIÓN
+        # =========================
+
+        offset = (pagina - 1) * porPagina
+
+        params["limite"] = porPagina
+        params["offset"] = offset
+
+        # =========================
+        # MOVIMIENTOS
+        # =========================
+
+        data_query = text(f"""
+            SELECT
+                cm.id,
+                cm.tipo,
+                cm.monto,
+                cm.descripcion,
+                cm.created_at,
+                cm.venta_id,
+                cm.estado_autorizacion,
+
+                c.id AS caja_id,
+                cc.nombre AS caja_nombre,
+
+                u.id AS usuario_id,
+                u.nombre AS usuario_nombre,
+
+                ua.id AS autorizado_por_id,
+
+                CASE
+                    WHEN cm.estado_autorizacion = 'pendiente'
+                        THEN 'En espera de autorizacion'
+
+                    WHEN cm.estado_autorizacion IN ('rechazado', 'rechazada')
+                        THEN 'Autorizacion rechazada'
+
+                    WHEN ua.nombre IS NULL
+                        THEN '-'
+
+                    ELSE ua.nombre
+                END AS autorizado_por_nombre
+
+            FROM caja_movimientos cm
+
+            INNER JOIN cajas c
+                ON c.id = cm.caja_id
+                AND c.empresa_uuid = :empresa_uuid
+
+            INNER JOIN cajas_config cc
+                ON cc.id = c.caja_config_id
+                AND cc.empresa_uuid = :empresa_uuid
+
+            LEFT JOIN usuarios u
+                ON u.id = cm.usuario_id
+                AND u.empresa_uuid = :empresa_uuid
+
+            LEFT JOIN usuarios ua
+                ON ua.id = cm.autorizado_por
+                AND ua.empresa_uuid = :empresa_uuid
+
+            WHERE {where_sql}
+
+            ORDER BY {order_by}
+
+            LIMIT :limite
+            OFFSET :offset
+        """)
+
+        resultado = await db.execute(
+            data_query,
+            params
+        )
+
+        movimientos = [
+            dict(row)
+            for row in resultado.mappings().all()
+        ]
+
+        return {
+            "ok": True,
+            "data": movimientos,
+            "total": total,
+            "pagina": pagina,
+            "porPagina": porPagina,
+            "totalPaginas": (total + porPagina - 1) // porPagina
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as e:
+        print("ERROR CARGANDO MOVIMIENTOS DE CAJAS:", str(e))
+
+        raise HTTPException(
+            status_code=500,
+            detail="Error interno al cargar los movimientos de cajas"
+        )
