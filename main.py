@@ -30657,6 +30657,147 @@ async def obtener_caja_actual(
             status_code=500,
             detail="Error interno al obtener la caja actual"
         )
+  
+
+@app.get("/cajas/cargar")
+async def cargar_cajas(
+    request: Request,
+    db: AsyncSession = Depends(get_db)
+):
+    try:
+        usuario = await obtener_usuario_web_autenticado(request, db)
+
+        empresa_uuid = usuario.empresa_uuid
+
+        if not empresa_uuid:
+            raise HTTPException(
+                status_code=403,
+                detail="El usuario no tiene una empresa asignada"
+            )
+
+        resultado = await db.execute(
+            text("""
+                SELECT
+                    cc.id,
+                    cc.nombre,
+                    cc.activa,
+                    cc.version,
+
+                    ca.id AS caja_abierta_id,
+                    ca.usuario_id AS usuario_asignado_id,
+                    u.nombre AS usuario_asignado,
+
+                    COALESCE(
+                        pendientes.movimientos_pendientes_autorizacion,
+                        0
+                    ) AS movimientos_pendientes_autorizacion,
+
+                    (
+                        COALESCE(
+                            pendientes.movimientos_pendientes_autorizacion,
+                            0
+                        ) > 0
+                    ) AS tiene_pendientes_autorizacion,
+
+                    (ca.id IS NOT NULL) AS abierta,
+
+                    uc.id AS ultima_caja_id,
+
+                    uc_cierre.id AS ultima_caja_cerrada_id,
+                    uc_cierre.fecha_cierre,
+                    uc_cierre.monto_final,
+                    uc_cierre.monto_contado,
+                    uc_cierre.motivo_cierre
+
+                FROM cajas_config cc
+
+                LEFT JOIN cajas ca
+                    ON ca.caja_config_id = cc.id
+                    AND ca.empresa_uuid = :empresa_uuid
+                    AND ca.estado = 'abierta'
+
+                LEFT JOIN usuarios u
+                    ON u.id = ca.usuario_id
+                    AND u.empresa_uuid = :empresa_uuid
+
+                LEFT JOIN LATERAL (
+                    SELECT
+                        COUNT(*) AS movimientos_pendientes_autorizacion
+
+                    FROM caja_movimientos cm
+
+                    WHERE cm.caja_id = ca.id
+                        AND cm.empresa_uuid = :empresa_uuid
+                        AND cm.estado_autorizacion = 'pendiente'
+
+                ) pendientes ON true
+
+                LEFT JOIN LATERAL (
+                    SELECT
+                        c.id
+
+                    FROM cajas c
+
+                    WHERE c.caja_config_id = cc.id
+                        AND c.empresa_uuid = :empresa_uuid
+
+                    ORDER BY c.fecha_apertura DESC NULLS LAST
+
+                    LIMIT 1
+
+                ) uc ON true
+
+                LEFT JOIN LATERAL (
+                    SELECT
+                        c.id,
+                        c.fecha_cierre,
+                        c.monto_final,
+                        c.monto_contado,
+                        c.motivo_cierre
+
+                    FROM cajas c
+
+                    WHERE c.caja_config_id = cc.id
+                        AND c.empresa_uuid = :empresa_uuid
+                        AND c.estado = 'cerrada'
+
+                    ORDER BY c.fecha_cierre DESC NULLS LAST
+
+                    LIMIT 1
+
+                ) uc_cierre ON true
+
+                WHERE cc.empresa_uuid = :empresa_uuid
+                    AND cc.deleted_at IS NULL
+
+                ORDER BY cc.id ASC
+            """),
+            {
+                "empresa_uuid": empresa_uuid
+            }
+        )
+
+        cajas = [
+            dict(row)
+            for row in resultado.mappings().all()
+        ]
+
+        return {
+            "ok": True,
+            "data": cajas
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as e:
+        print("ERROR CARGANDO CAJAS:", str(e))
+
+        raise HTTPException(
+            status_code=500,
+            detail="Error interno al cargar las cajas"
+        )
+
         
 """ CAJAS CONFIGURACIONES """
 
