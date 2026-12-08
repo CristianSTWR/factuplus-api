@@ -27373,7 +27373,6 @@ async def listar_ventas(
         )
 
 
-
 class AbonarVentaSchema(BaseModel):
     monto: Decimal = Field(gt=0)
     metodo_pago_id: str
@@ -31330,3 +31329,335 @@ async def cargar_movimientos_cajas(
             status_code=500,
             detail="Error interno al cargar los movimientos de cajas"
         )
+
+
+
+""" Clientes """
+
+
+
+@app.get("/clientes/cargar")
+async def cargar_clientes(
+    request: Request,
+    busqueda: str = "",
+    estado_credito: str = "",
+    balance: str = "",
+    actividad: str = "",
+    ordenar: str = "nombre",
+    pagina: int = 1,
+    limite: int = 12,
+    db: AsyncSession = Depends(get_db)
+):
+    try:
+        usuario = await obtener_usuario_web_autenticado(request, db)
+
+        empresa_uuid = usuario.empresa_uuid
+
+        if not empresa_uuid:
+            raise HTTPException(
+                status_code=403,
+                detail="El usuario no tiene una empresa asignada"
+            )
+
+        pagina = max(1, pagina)
+        limite = max(1, min(limite, 100))
+        offset = (pagina - 1) * limite
+
+        # =========================
+        # FILTROS
+        # =========================
+
+        condiciones = [
+            "c.empresa_uuid = :empresa_uuid",
+            "c.deleted_at IS NULL"
+        ]
+
+        params = {
+            "empresa_uuid": empresa_uuid
+        }
+
+        if busqueda.strip():
+            condiciones.append("""
+                (
+                    c.codigo ILIKE :busqueda
+                    OR c.nombre ILIKE :busqueda
+                    OR c.documento ILIKE :busqueda
+                    OR c.telefono ILIKE :busqueda
+                )
+            """)
+
+            params["busqueda"] = f"%{busqueda.strip()}%"
+
+        estado_credito_sql = """
+            CASE
+                WHEN c.estado_credito = 'bloqueado'
+                    THEN 'bloqueado'
+
+                WHEN c.estado_credito = 'moroso'
+                    THEN 'moroso'
+
+                WHEN COALESCE(vp.balance, 0) > 0
+                    THEN 'con_saldo'
+
+                ELSE 'al_dia'
+            END
+        """
+
+        if estado_credito:
+            condiciones.append(
+                f"{estado_credito_sql} = :estado_credito"
+            )
+
+            params["estado_credito"] = estado_credito
+
+        if balance == "sin_deuda":
+            condiciones.append(
+                "COALESCE(vp.balance, 0) <= 0"
+            )
+
+        elif balance == "con_deuda":
+            condiciones.append(
+                "COALESCE(vp.balance, 0) > 0"
+            )
+
+        if actividad == "activos":
+            condiciones.append("c.activo = true")
+
+        elif actividad == "inactivos":
+            condiciones.append("c.activo = false")
+
+        where_sql = " AND ".join(condiciones)
+
+        # =========================
+        # JOINS
+        # =========================
+
+        joins = """
+            LEFT JOIN (
+                SELECT
+                    v.cliente_id,
+
+                    SUM(
+                        COALESCE(v.total, 0)
+                    ) AS total_comprado,
+
+                    COUNT(*) AS cantidad_compras,
+
+                    AVG(
+                        COALESCE(v.total, 0)
+                    ) AS ticket_promedio,
+
+                    MAX(v.created_at) AS ultima_compra
+
+                FROM ventas v
+
+                WHERE v.empresa_uuid = :empresa_uuid
+                    AND v.deleted_at IS NULL
+                    AND v.estado = 'completada'
+
+                GROUP BY v.cliente_id
+            ) ce ON ce.cliente_id = c.id
+
+            LEFT JOIN (
+                SELECT
+                    v.cliente_id,
+
+                    SUM(
+                        GREATEST(
+                            COALESCE(v.monto_pendiente, 0) -
+                            CASE
+                                WHEN LOWER(v.tipo_pago) = 'credito'
+                                    THEN COALESCE(dv.total_devuelto, 0)
+                                ELSE 0
+                            END,
+                            0
+                        )
+                    ) AS balance,
+
+                    COUNT(*) FILTER (
+                        WHERE GREATEST(
+                            COALESCE(v.monto_pendiente, 0) -
+                            CASE
+                                WHEN LOWER(v.tipo_pago) = 'credito'
+                                    THEN COALESCE(dv.total_devuelto, 0)
+                                ELSE 0
+                            END,
+                            0
+                        ) > 0
+                    ) AS cantidad_pendiente
+
+                FROM ventas v
+
+                LEFT JOIN (
+                    SELECT
+                        venta_id,
+                        SUM(total) AS total_devuelto
+
+                    FROM devoluciones
+
+                    WHERE LOWER(estado) = 'completada'
+
+                    GROUP BY venta_id
+                ) dv ON dv.venta_id = v.id
+
+                WHERE v.empresa_uuid = :empresa_uuid
+                    AND v.estado = 'pendiente'
+                    AND v.deleted_at IS NULL
+
+                GROUP BY v.cliente_id
+            ) vp ON vp.cliente_id = c.id
+
+            LEFT JOIN (
+                SELECT
+                    v.cliente_id,
+                    SUM(d.total) AS total_devuelto
+
+                FROM devoluciones d
+
+                INNER JOIN ventas v
+                    ON v.id = d.venta_id
+
+                WHERE LOWER(d.estado) = 'completada'
+                    AND v.deleted_at IS NULL
+                    AND v.empresa_uuid = :empresa_uuid
+
+                GROUP BY v.cliente_id
+            ) dc ON dc.cliente_id = c.id
+        """
+
+        # =========================
+        # ORDENAMIENTO
+        # =========================
+
+        ordenamientos = {
+            "nombre": "c.nombre ASC",
+            "total-desc": "COALESCE(ce.total_comprado, 0) DESC",
+            "total-asc": "COALESCE(ce.total_comprado, 0) ASC",
+            "fecha-desc": "ce.ultima_compra DESC NULLS LAST",
+            "balance-desc": "COALESCE(vp.balance, 0) DESC"
+        }
+
+        order_by = ordenamientos.get(
+            ordenar,
+            ordenamientos["nombre"]
+        )
+
+        # =========================
+        # TOTAL
+        # =========================
+
+        count_query = text(f"""
+            SELECT COUNT(*)::int
+
+            FROM clientes c
+
+            {joins}
+
+            WHERE {where_sql}
+        """)
+
+        count_result = await db.execute(
+            count_query,
+            params
+        )
+
+        total = count_result.scalar() or 0
+
+        # =========================
+        # PAGINACIÓN
+        # =========================
+
+        params["limite"] = limite
+        params["offset"] = offset
+
+        # =========================
+        # CLIENTES
+        # =========================
+
+        data_query = text(f"""
+            SELECT
+                c.id,
+                c.codigo,
+                c.nombre,
+                c.telefono,
+                c.email,
+                c.direccion,
+                c.ciudad,
+                c.sector,
+                c.documento,
+                c.cliente_fiscal,
+                c.limite_credito,
+
+                COALESCE(vp.balance, 0) AS balance,
+
+                COALESCE(
+                    vp.cantidad_pendiente,
+                    0
+                ) AS cantidad_pendiente,
+
+                {estado_credito_sql} AS estado_credito,
+
+                c.activo,
+                c.created_at,
+                c.version,
+
+                GREATEST(
+                    COALESCE(ce.total_comprado, 0) -
+                    COALESCE(dc.total_devuelto, 0),
+                    0
+                ) AS total_comprado,
+
+                COALESCE(
+                    ce.cantidad_compras,
+                    0
+                ) AS cantidad_compras,
+
+                COALESCE(
+                    ce.ticket_promedio,
+                    0
+                ) AS ticket_promedio,
+
+                ce.ultima_compra
+
+            FROM clientes c
+
+            {joins}
+
+            WHERE {where_sql}
+
+            ORDER BY {order_by}, c.nombre ASC
+
+            LIMIT :limite
+            OFFSET :offset
+        """)
+
+        resultado = await db.execute(
+            data_query,
+            params
+        )
+
+        clientes = [
+            dict(row)
+            for row in resultado.mappings().all()
+        ]
+
+        return {
+            "ok": True,
+            "data": clientes,
+            "total": total,
+            "pagina": pagina,
+            "limite": limite,
+            "totalPaginas": (total + limite - 1) // limite
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as e:
+        print("ERROR CARGANDO CLIENTES:", str(e))
+
+        raise HTTPException(
+            status_code=500,
+            detail="Error interno al cargar los clientes"
+        )
+
