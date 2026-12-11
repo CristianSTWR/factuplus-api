@@ -31796,8 +31796,31 @@ async def cargar_clientes(
         # =========================
 
         joins = """
-            LEFT JOIN clientes_estadisticas ce
-                ON ce.cliente_id = c.id
+            LEFT JOIN (
+                SELECT
+                    v.cliente_id,
+
+                    SUM(
+                        COALESCE(v.total, 0)
+                    ) AS total_comprado,
+
+                    COUNT(*) AS cantidad_compras,
+
+                    AVG(
+                        COALESCE(v.total, 0)
+                    ) AS ticket_promedio,
+
+                    MAX(v.created_at) AS ultima_compra
+
+                FROM ventas v
+
+                WHERE v.empresa_uuid = :empresa_uuid
+                    AND v.deleted_at IS NULL
+                    AND v.estado = 'completada'
+
+                GROUP BY v.cliente_id
+
+            ) ce ON ce.cliente_id = c.id
 
             LEFT JOIN (
                 SELECT
