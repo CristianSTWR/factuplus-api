@@ -31687,7 +31687,6 @@ async def cargar_movimientos_cajas(
 """ Clientes """
 
 
-
 @app.get("/clientes/cargar")
 async def cargar_clientes(
     request: Request,
@@ -31701,7 +31700,10 @@ async def cargar_clientes(
     db: AsyncSession = Depends(get_db)
 ):
     try:
-        usuario = await obtener_usuario_web_autenticado(request, db)
+        usuario = await obtener_usuario_web_autenticado(
+            request,
+            db
+        )
 
         empresa_uuid = usuario.empresa_uuid
 
@@ -31714,10 +31716,6 @@ async def cargar_clientes(
         pagina = max(1, pagina)
         limite = max(1, min(limite, 100))
         offset = (pagina - 1) * limite
-
-        # =========================
-        # FILTROS
-        # =========================
 
         condiciones = [
             "c.empresa_uuid = :empresa_uuid",
@@ -31780,35 +31778,26 @@ async def cargar_clientes(
 
         where_sql = " AND ".join(condiciones)
 
+        ordenamientos = {
+            "nombre": "c.nombre ASC",
+            "total-desc": "COALESCE(ce.total_comprado, 0) DESC",
+            "total-asc": "COALESCE(ce.total_comprado, 0) ASC",
+            "fecha-desc": "ce.ultima_compra DESC NULLS LAST",
+            "balance-desc": "COALESCE(vp.balance, 0) DESC"
+        }
+
+        order_by = ordenamientos.get(
+            ordenar,
+            ordenamientos["nombre"]
+        )
+
         # =========================
         # JOINS
         # =========================
 
         joins = """
-            LEFT JOIN (
-                SELECT
-                    v.cliente_id,
-
-                    SUM(
-                        COALESCE(v.total, 0)
-                    ) AS total_comprado,
-
-                    COUNT(*) AS cantidad_compras,
-
-                    AVG(
-                        COALESCE(v.total, 0)
-                    ) AS ticket_promedio,
-
-                    MAX(v.created_at) AS ultima_compra
-
-                FROM ventas v
-
-                WHERE v.empresa_uuid = :empresa_uuid
-                    AND v.deleted_at IS NULL
-                    AND v.estado = 'completada'
-
-                GROUP BY v.cliente_id
-            ) ce ON ce.cliente_id = c.id
+            LEFT JOIN clientes_estadisticas ce
+                ON ce.cliente_id = c.id
 
             LEFT JOIN (
                 SELECT
@@ -31857,11 +31846,13 @@ async def cargar_clientes(
                     AND v.deleted_at IS NULL
 
                 GROUP BY v.cliente_id
+
             ) vp ON vp.cliente_id = c.id
 
             LEFT JOIN (
                 SELECT
                     v.cliente_id,
+
                     SUM(d.total) AS total_devuelto
 
                 FROM devoluciones d
@@ -31874,32 +31865,16 @@ async def cargar_clientes(
                     AND v.empresa_uuid = :empresa_uuid
 
                 GROUP BY v.cliente_id
+
             ) dc ON dc.cliente_id = c.id
         """
-
-        # =========================
-        # ORDENAMIENTO
-        # =========================
-
-        ordenamientos = {
-            "nombre": "c.nombre ASC",
-            "total-desc": "COALESCE(ce.total_comprado, 0) DESC",
-            "total-asc": "COALESCE(ce.total_comprado, 0) ASC",
-            "fecha-desc": "ce.ultima_compra DESC NULLS LAST",
-            "balance-desc": "COALESCE(vp.balance, 0) DESC"
-        }
-
-        order_by = ordenamientos.get(
-            ordenar,
-            ordenamientos["nombre"]
-        )
 
         # =========================
         # TOTAL
         # =========================
 
         count_query = text(f"""
-            SELECT COUNT(*)::int
+            SELECT COUNT(DISTINCT c.id)::int
 
             FROM clientes c
 
@@ -31916,7 +31891,7 @@ async def cargar_clientes(
         total = count_result.scalar() or 0
 
         # =========================
-        # PAGINACIÓN
+        # PAGINACION
         # =========================
 
         params["limite"] = limite
@@ -31999,17 +31974,21 @@ async def cargar_clientes(
             "total": total,
             "pagina": pagina,
             "limite": limite,
-            "totalPaginas": (total + limite - 1) // limite
+            "totalPaginas": (
+                (total + limite - 1) // limite
+            )
         }
 
     except HTTPException:
         raise
 
     except Exception as e:
-        print("ERROR CARGANDO CLIENTES:", str(e))
+        print(
+            "ERROR CARGANDO CLIENTES:",
+            str(e)
+        )
 
         raise HTTPException(
             status_code=500,
             detail="Error interno al cargar los clientes"
         )
-
