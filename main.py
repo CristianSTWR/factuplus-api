@@ -120,7 +120,7 @@ from models import Planes, PaypalEnv, License, PaypalWebhookEvent, Company, User
 from models import Compra, CompraDetalle, VentaDetalle, Pago, HistorialStock, Devolucion, DevolucionDetalle, Cotizacion, CotizacionDetalle, Descuento, DescuentoCliente, DescuentoCondicion, DescuentoDia, DescuentoProducto
 from models import PushNotification
 from models import SecuenciaECF, EcfFirmadorTicket, EcfRecepcionIntento, EcfAcuse, EcfRecibido, EcfCertificado, AuditoriaInventario, AuditoriaInventarioDetalle
-from models import AlertaStock
+from models import AlertaStock, AbonoCliente
 
 # WEB
 from models import ListaEspera, EmpresaDispositivo
@@ -8311,6 +8311,63 @@ async def sync_batch(
                     "sync_cursor": auditoria.sync_cursor
                 })
 
+            
+            elif item_type == "crear_abono_cliente":
+
+                abono_id = UUID(payload["id"])
+
+                q = await db.execute(
+                    select(AbonoCliente).where(
+                        AbonoCliente.id == abono_id,
+                        AbonoCliente.empresa_uuid == payload["empresa_uuid"]
+                    )
+                )
+
+                abono = q.scalar_one_or_none()
+
+                if not abono:
+
+                    siguiente_cursor = await obtener_siguiente_abonos_clientes_cursor(
+                        db,
+                        payload["empresa_uuid"]
+                    )
+
+                    abono = AbonoCliente(
+                        id=abono_id,
+                        empresa_uuid=payload["empresa_uuid"],
+                        cliente_id=UUID(payload["cliente_id"]),
+                        monto_total=payload.get("monto_total", 0),
+                        usuario_id=(
+                            UUID(payload["usuario_id"])
+                            if payload.get("usuario_id")
+                            else None
+                        ),
+                        caja_id=(
+                            UUID(payload["caja_id"])
+                            if payload.get("caja_id")
+                            else None
+                        ),
+                        observacion=payload.get("observacion"),
+                        estado=payload.get("estado", "completado"),
+                        version=payload.get("version", 1),
+                        sync_cursor=siguiente_cursor,
+                        sync_status="synced",
+                        created_at=(
+                            parse_datetime(payload["created_at"])
+                            if payload.get("created_at")
+                            else None
+                        ),
+                        updated_at=(
+                            parse_datetime(payload["updated_at"])
+                            if payload.get("updated_at")
+                            else None
+                        )
+             
+                    )
+
+                    db.add(abono)
+
+                    await db.flush()
             """ elif item_type == "create_producto":
 
                 q = await db.execute(
@@ -10467,6 +10524,133 @@ async def clientes_changes(
 
         "has_more":
             len(clientes) == limit
+    }
+
+@app.get("/sync/abonos-clientes/changes")
+async def abonos_clientes_changes(
+    empresa_uuid: str,
+    cursor: int | None = None,
+    limit: int = 5000,
+    authorization: str = Header(None),
+    db: AsyncSession = Depends(get_db)
+):
+    token = authorization.replace(
+        "Bearer ",
+        ""
+    )
+
+    usuario_actual = await verificar_token(
+        token,
+        db
+    )
+
+    if usuario_actual.empresa_uuid != empresa_uuid:
+        raise HTTPException(
+            status_code=403,
+            detail="Acceso denegado"
+        )
+
+    query = select(AbonoCliente).where(
+        AbonoCliente.empresa_uuid == empresa_uuid
+    )
+
+    if cursor is not None:
+        query = query.where(
+            AbonoCliente.sync_cursor > cursor
+        )
+
+    query = query.order_by(
+        AbonoCliente.sync_cursor.asc()
+    )
+
+    query = query.limit(limit)
+
+    result = await db.execute(query)
+
+    abonos = result.scalars().all()
+
+    print(
+        "SYNC ABONOS CLIENTES:",
+        {
+            "empresa_uuid": empresa_uuid,
+            "cursor_recibido": cursor,
+            "cantidad": len(abonos),
+            "primer_cursor": (
+                abonos[0].sync_cursor
+                if abonos
+                else None
+            ),
+            "ultimo_cursor": (
+                abonos[-1].sync_cursor
+                if abonos
+                else None
+            )
+        }
+    )
+
+    return {
+        "items": [
+            {
+                "id": str(abono.id),
+
+                "empresa_uuid": abono.empresa_uuid,
+
+                "cliente_id": str(abono.cliente_id),
+
+                "venta_id": (
+                    str(abono.venta_id)
+                    if abono.venta_id
+                    else None
+                ),
+
+                "monto_total": float(
+                    abono.monto_total or 0
+                ),
+
+                "usuario_id": (
+                    str(abono.usuario_id)
+                    if abono.usuario_id
+                    else None
+                ),
+
+                "caja_id": (
+                    str(abono.caja_id)
+                    if abono.caja_id
+                    else None
+                ),
+
+                "observacion": abono.observacion,
+
+                "estado": abono.estado,
+
+                "sync_status": abono.sync_status,
+
+                "version": abono.version,
+
+                "sync_cursor": abono.sync_cursor,
+
+                "fecha": (
+                    abono.fecha.isoformat()
+                    if abono.fecha
+                    else None
+                ),
+
+                "created_at": (
+                    abono.created_at.isoformat()
+                    if abono.created_at
+                    else None
+                ),
+
+                "updated_at": (
+                    abono.updated_at.isoformat()
+                    if abono.updated_at
+                    else None
+                )
+            }
+            for abono in abonos
+        ],
+
+        "has_more": len(abonos) == limit
     }
     
 @app.get("/sync/suplidores/changes")
@@ -16295,6 +16479,96 @@ async def restore_clientes_changes(
             len(clientes) == limit
     }
     
+
+
+@app.get("/restore/abonos-clientes/changes")
+async def restore_abonos_clientes_changes(
+    empresa_uuid: str,
+    limit: int = 1000,
+    offset: int = 0,
+    authorization: str = Header(None),
+    db: AsyncSession = Depends(get_db)
+):
+
+    if not authorization:
+        raise HTTPException(
+            status_code=401,
+            detail="Token requerido"
+        )
+
+    token_tmp = authorization.replace(
+        "Bearer ",
+        ""
+    ).strip()
+
+    await verificar_token_restore(
+        token_tmp,
+        empresa_uuid
+    )
+
+    query = (
+        select(AbonoCliente)
+        .where(
+            AbonoCliente.empresa_uuid == empresa_uuid
+        )
+        .order_by(
+            AbonoCliente.sync_cursor.desc()
+        )
+        .limit(limit)
+        .offset(offset)
+    )
+
+    result = await db.execute(query)
+
+    abonos = result.scalars().all()
+
+    return {
+        "items": [
+            {
+                "id": str(abono.id),
+
+                "empresa_uuid": abono.empresa_uuid,
+
+                "cliente_id": str(abono.cliente_id)
+                if abono.cliente_id else None,
+
+                "venta_id": str(abono.venta_id)
+                if abono.venta_id else None,
+
+                "monto_total": float(abono.monto_total or 0),
+
+                "usuario_id": str(abono.usuario_id)
+                if abono.usuario_id else None,
+
+                "caja_id": str(abono.caja_id)
+                if abono.caja_id else None,
+
+                "observacion": abono.observacion,
+
+                "estado": abono.estado,
+
+                "sync_status": abono.sync_status,
+
+                "sync_cursor": abono.sync_cursor,
+
+                "version": abono.version,
+
+                "fecha": abono.fecha.isoformat()
+                if abono.fecha else None,
+
+                "created_at": abono.created_at.isoformat()
+                if abono.created_at else None,
+
+                "updated_at": abono.updated_at.isoformat()
+                if abono.updated_at else None
+            }
+            for abono in abonos
+        ],
+
+        "has_more": len(abonos) == limit
+    }
+
+
 @app.get("/restore/compras-detalles/changes")
 async def restore_compras_detalles_changes(
     empresa_uuid: str,
@@ -24221,6 +24495,84 @@ async def obtener_siguiente_auditorias_inventario_detalles_cursor(
     return int(
         resultado_final.scalar_one()
     )  
+
+
+async def obtener_siguiente_abonos_clientes_cursor(
+    db: AsyncSession,
+    empresa_uuid: str
+):
+    await db.execute(
+        text("""
+            INSERT INTO empresa_sync_counters (
+                empresa_uuid,
+                abonos_clientes_cursor
+            )
+            VALUES (
+                :empresa_uuid,
+                0
+            )
+            ON CONFLICT (empresa_uuid)
+            DO NOTHING
+        """),
+        {
+            "empresa_uuid": empresa_uuid
+        }
+    )
+
+    resultado = await db.execute(
+        text("""
+            SELECT abonos_clientes_cursor
+            FROM empresa_sync_counters
+            WHERE empresa_uuid = :empresa_uuid
+            FOR UPDATE
+        """),
+        {
+            "empresa_uuid": empresa_uuid
+        }
+    )
+
+    cursor_actual = int(
+        resultado.scalar_one() or 0
+    )
+
+    resultado_max = await db.execute(
+        text("""
+            SELECT COALESCE(
+                MAX(sync_cursor),
+                0
+            )
+            FROM abonos_clientes
+            WHERE empresa_uuid = :empresa_uuid
+        """),
+        {
+            "empresa_uuid": empresa_uuid
+        }
+    )
+
+    max_cursor = int(
+        resultado_max.scalar_one() or 0
+    )
+
+    siguiente_cursor = (
+        max(cursor_actual, max_cursor) + 1
+    )
+
+    resultado_final = await db.execute(
+        text("""
+            UPDATE empresa_sync_counters
+            SET abonos_clientes_cursor = :abonos_clientes_cursor
+            WHERE empresa_uuid = :empresa_uuid
+            RETURNING abonos_clientes_cursor
+        """),
+        {
+            "empresa_uuid": empresa_uuid,
+            "abonos_clientes_cursor": siguiente_cursor
+        }
+    )
+
+    return int(
+        resultado_final.scalar_one()
+    )
 
 """ PAGINA WEB """
 
