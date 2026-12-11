@@ -31687,7 +31687,6 @@ async def cargar_movimientos_cajas(
 """ Clientes """
 
 
-
 @app.get("/clientes/cargar")
 async def cargar_clientes(
     request: Request,
@@ -31701,10 +31700,7 @@ async def cargar_clientes(
     db: AsyncSession = Depends(get_db)
 ):
     try:
-        usuario = await obtener_usuario_web_autenticado(
-            request,
-            db
-        )
+        usuario = await obtener_usuario_web_autenticado(request, db)
 
         empresa_uuid = usuario.empresa_uuid
 
@@ -31801,7 +31797,7 @@ async def cargar_clientes(
         )
 
         # =========================
-        # JOINS Y ESTADISTICAS
+        # JOINS
         # =========================
 
         joins = """
@@ -31809,23 +31805,25 @@ async def cargar_clientes(
                 SELECT
                     v.cliente_id,
 
-                    SUM(
-                        COALESCE(v.total, 0)
+                    COALESCE(
+                        SUM(v.total),
+                        0
                     ) AS total_comprado,
 
-                    COUNT(*) AS cantidad_compras,
+                    COUNT(*)::INTEGER AS cantidad_compras,
 
-                    AVG(
-                        COALESCE(v.total, 0)
+                    COALESCE(
+                        AVG(v.total),
+                        0
                     ) AS ticket_promedio,
 
-                    MAX(v.created_at) AS ultima_compra
+                    MAX(v.fecha) AS ultima_compra
 
                 FROM ventas v
 
                 WHERE v.empresa_uuid = :empresa_uuid
                     AND v.deleted_at IS NULL
-                    AND v.estado = 'completada'
+                    AND v.estado <> 'anulada'
                     AND v.cliente_id IS NOT NULL
 
                 GROUP BY v.cliente_id
@@ -31864,15 +31862,14 @@ async def cargar_clientes(
 
                 LEFT JOIN (
                     SELECT
-                        d.venta_id,
+                        venta_id,
+                        SUM(total) AS total_devuelto
 
-                        SUM(d.total) AS total_devuelto
+                    FROM devoluciones
 
-                    FROM devoluciones d
+                    WHERE LOWER(estado) = 'completada'
 
-                    WHERE LOWER(d.estado) = 'completada'
-
-                    GROUP BY d.venta_id
+                    GROUP BY venta_id
 
                 ) dv ON dv.venta_id = v.id
 
@@ -31897,8 +31894,8 @@ async def cargar_clientes(
                     ON v.id = d.venta_id
 
                 WHERE LOWER(d.estado) = 'completada'
-                    AND v.empresa_uuid = :empresa_uuid
                     AND v.deleted_at IS NULL
+                    AND v.empresa_uuid = :empresa_uuid
                     AND v.cliente_id IS NOT NULL
 
                 GROUP BY v.cliente_id
@@ -31907,11 +31904,11 @@ async def cargar_clientes(
         """
 
         # =========================
-        # TOTAL DE CLIENTES
+        # TOTAL CLIENTES
         # =========================
 
         count_query = text(f"""
-            SELECT COUNT(DISTINCT c.id)::int
+            SELECT COUNT(*)::int
 
             FROM clientes c
 
@@ -31935,7 +31932,7 @@ async def cargar_clientes(
         params["offset"] = offset
 
         # =========================
-        # CONSULTA DE CLIENTES
+        # CONSULTAR CLIENTES
         # =========================
 
         data_query = text(f"""
@@ -32011,10 +32008,10 @@ async def cargar_clientes(
         print(
             "CLIENTES CARGADOS:",
             {
-                "empresa_uuid": empresa_uuid,
-                "cantidad": len(clientes),
+                "empresa_uuid": str(empresa_uuid),
                 "total": total,
-                "pagina": pagina
+                "pagina": pagina,
+                "clientes": len(clientes)
             }
         )
 
@@ -32033,13 +32030,9 @@ async def cargar_clientes(
         raise
 
     except Exception as e:
-        print(
-            "ERROR CARGANDO CLIENTES:",
-            str(e)
-        )
+        print("ERROR CARGANDO CLIENTES:", str(e))
 
         raise HTTPException(
             status_code=500,
             detail="Error interno al cargar los clientes"
         )
-
