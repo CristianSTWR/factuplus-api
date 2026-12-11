@@ -31687,6 +31687,7 @@ async def cargar_movimientos_cajas(
 """ Clientes """
 
 
+
 @app.get("/clientes/cargar")
 async def cargar_clientes(
     request: Request,
@@ -31716,6 +31717,10 @@ async def cargar_clientes(
         pagina = max(1, pagina)
         limite = max(1, min(limite, 100))
         offset = (pagina - 1) * limite
+
+        # =========================
+        # FILTROS
+        # =========================
 
         condiciones = [
             "c.empresa_uuid = :empresa_uuid",
@@ -31778,6 +31783,10 @@ async def cargar_clientes(
 
         where_sql = " AND ".join(condiciones)
 
+        # =========================
+        # ORDENAMIENTO
+        # =========================
+
         ordenamientos = {
             "nombre": "c.nombre ASC",
             "total-desc": "COALESCE(ce.total_comprado, 0) DESC",
@@ -31792,7 +31801,7 @@ async def cargar_clientes(
         )
 
         # =========================
-        # JOINS
+        # JOINS Y ESTADISTICAS
         # =========================
 
         joins = """
@@ -31817,6 +31826,7 @@ async def cargar_clientes(
                 WHERE v.empresa_uuid = :empresa_uuid
                     AND v.deleted_at IS NULL
                     AND v.estado = 'completada'
+                    AND v.cliente_id IS NOT NULL
 
                 GROUP BY v.cliente_id
 
@@ -31854,19 +31864,22 @@ async def cargar_clientes(
 
                 LEFT JOIN (
                     SELECT
-                        venta_id,
-                        SUM(total) AS total_devuelto
+                        d.venta_id,
 
-                    FROM devoluciones
+                        SUM(d.total) AS total_devuelto
 
-                    WHERE LOWER(estado) = 'completada'
+                    FROM devoluciones d
 
-                    GROUP BY venta_id
+                    WHERE LOWER(d.estado) = 'completada'
+
+                    GROUP BY d.venta_id
+
                 ) dv ON dv.venta_id = v.id
 
                 WHERE v.empresa_uuid = :empresa_uuid
                     AND v.estado = 'pendiente'
                     AND v.deleted_at IS NULL
+                    AND v.cliente_id IS NOT NULL
 
                 GROUP BY v.cliente_id
 
@@ -31884,8 +31897,9 @@ async def cargar_clientes(
                     ON v.id = d.venta_id
 
                 WHERE LOWER(d.estado) = 'completada'
-                    AND v.deleted_at IS NULL
                     AND v.empresa_uuid = :empresa_uuid
+                    AND v.deleted_at IS NULL
+                    AND v.cliente_id IS NOT NULL
 
                 GROUP BY v.cliente_id
 
@@ -31893,7 +31907,7 @@ async def cargar_clientes(
         """
 
         # =========================
-        # TOTAL
+        # TOTAL DE CLIENTES
         # =========================
 
         count_query = text(f"""
@@ -31921,7 +31935,7 @@ async def cargar_clientes(
         params["offset"] = offset
 
         # =========================
-        # CLIENTES
+        # CONSULTA DE CLIENTES
         # =========================
 
         data_query = text(f"""
@@ -31938,7 +31952,10 @@ async def cargar_clientes(
                 c.cliente_fiscal,
                 c.limite_credito,
 
-                COALESCE(vp.balance, 0) AS balance,
+                COALESCE(
+                    vp.balance,
+                    0
+                ) AS balance,
 
                 COALESCE(
                     vp.cantidad_pendiente,
@@ -31991,6 +32008,16 @@ async def cargar_clientes(
             for row in resultado.mappings().all()
         ]
 
+        print(
+            "CLIENTES CARGADOS:",
+            {
+                "empresa_uuid": empresa_uuid,
+                "cantidad": len(clientes),
+                "total": total,
+                "pagina": pagina
+            }
+        )
+
         return {
             "ok": True,
             "data": clientes,
@@ -32015,3 +32042,4 @@ async def cargar_clientes(
             status_code=500,
             detail="Error interno al cargar los clientes"
         )
+
