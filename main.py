@@ -32036,3 +32036,83 @@ async def cargar_clientes(
             status_code=500,
             detail="Error interno al cargar los clientes"
         )
+        
+        
+""" PERMISOS """
+
+@app.get("/usuarios/permisos")
+async def obtener_permisos_usuario(
+    request: Request,
+    db: AsyncSession = Depends(get_db)
+):
+    etapa = "Autenticando usuario"
+    usuario_id = None
+    empresa_uuid = None
+
+    try:
+        usuario = await obtener_usuario_web_autenticado(request, db)
+
+        usuario_id = usuario.id
+        empresa_uuid = usuario.empresa_uuid
+
+        if not empresa_uuid:
+            raise HTTPException(
+                status_code=403,
+                detail="El usuario no tiene una empresa asignada"
+            )
+
+        etapa = "Consultando permisos del usuario"
+
+        resultado = await db.execute(
+            text("""
+                SELECT DISTINCT p.clave
+                FROM usuario_roles ur
+                INNER JOIN roles r
+                    ON r.id = ur.rol_id
+                INNER JOIN rol_permisos rp
+                    ON rp.rol_id = ur.rol_id
+                INNER JOIN permisos p
+                    ON p.id = rp.permiso_id
+                WHERE ur.usuario_id = :usuario_id
+                    AND ur.deleted_at IS NULL
+                    AND r.deleted_at IS NULL
+                    AND rp.deleted_at IS NULL
+                ORDER BY p.clave
+            """),
+            {
+                "usuario_id": usuario_id
+            }
+        )
+
+        permisos = [
+            fila["clave"]
+            for fila in resultado.mappings().all()
+        ]
+
+        return {
+            "ok": True,
+            "usuario_id": str(usuario_id),
+            "empresa_uuid": str(empresa_uuid),
+            "permisos": permisos,
+            "cantidad": len(permisos)
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as e:
+        print(
+            "ERROR OBTENIENDO PERMISOS:",
+            {
+                "etapa": etapa,
+                "usuario_id": str(usuario_id) if usuario_id else None,
+                "empresa_uuid": str(empresa_uuid) if empresa_uuid else None,
+                "error": str(e)
+            }
+        )
+
+        raise HTTPException(
+            status_code=500,
+            detail=f"No se pudieron obtener los permisos durante la etapa: {etapa}"
+        )
+        
