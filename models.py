@@ -2089,6 +2089,13 @@ class Cliente(Base):
         default="al_dia",
         server_default=text("'al_dia'")
     )
+    
+    cliente_fiscal: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false")
+    )
 
     activo: Mapped[bool] = mapped_column(
         Boolean,

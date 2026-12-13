@@ -32116,3 +32116,136 @@ async def obtener_permisos_usuario(
             detail=f"No se pudieron obtener los permisos durante la etapa: {etapa}"
         )
         
+        
+        
+""" CLIENTES """
+
+
+@app.put("/clientes/{cliente_id}")
+async def actualizar_cliente(
+    cliente_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db)
+):
+    try:
+        usuario = await obtener_usuario_web_autenticado(request, db)
+        empresa_uuid = str(usuario.empresa_uuid)
+
+        try:
+            cliente_uuid = UUID(cliente_id)
+        except (ValueError, TypeError):
+            raise ValueError("ID del cliente no es válido")
+
+        datos = await request.json()
+
+        if not isinstance(datos, dict):
+            raise ValueError("Los datos del cliente no son válidos")
+
+        nombre = str(datos.get("nombre") or "").strip()
+        documento = datos.get("documento")
+        telefono = datos.get("telefono")
+        correo = datos.get("correo")
+        direccion = datos.get("direccion")
+        ciudad = datos.get("ciudad")
+        sector = datos.get("sector")
+        cliente_fiscal = datos.get("cliente_fiscal")
+
+        try:
+            limite_credito = Decimal(
+                str(datos.get("limite_credito") or 0)
+            )
+        except (InvalidOperation, TypeError, ValueError):
+            raise ValueError("El límite de crédito no es válido")
+
+        if not nombre:
+            raise ValueError("El nombre del cliente es obligatorio")
+
+        if not limite_credito.is_finite() or limite_credito < 0:
+            raise ValueError("El límite de crédito no es válido")
+
+        if cliente_fiscal is not None and not isinstance(cliente_fiscal, bool):
+            raise ValueError("El tipo de cliente fiscal no es válido")
+
+        resultado = await db.execute(
+            select(Cliente).where(
+                Cliente.id == cliente_uuid,
+                Cliente.empresa_uuid == empresa_uuid,
+                Cliente.deleted_at.is_(None)
+            )
+        )
+
+        cliente = resultado.scalar_one_or_none()
+
+        if not cliente:
+            raise HTTPException(
+                status_code=404,
+                detail="Cliente no encontrado"
+            )
+
+        cliente.nombre = nombre
+        cliente.documento = documento or None
+        cliente.telefono = telefono or None
+        cliente.email = correo or None
+        cliente.direccion = direccion or None
+        cliente.ciudad = ciudad or None
+        cliente.sector = sector or None
+        cliente.limite_credito = limite_credito
+
+        if cliente_fiscal is not None:
+            cliente.cliente_fiscal = cliente_fiscal
+
+        cliente.version = (cliente.version or 0) + 1
+        cliente.sync_status = "synced"
+        cliente.sync_cursor = await obtener_siguiente_clientes_cursor(
+            db,
+            empresa_uuid
+        )
+        cliente.updated_at = datetime.now(timezone.utc)
+
+        await db.flush()
+
+        await db.commit()
+
+        return {
+            "ok": True,
+            "message": "Cliente actualizado correctamente",
+            "data": {
+                "id": str(cliente.id),
+                "empresa_uuid": empresa_uuid,
+                "nombre": cliente.nombre,
+                "documento": cliente.documento,
+                "telefono": cliente.telefono,
+                "email": cliente.email,
+                "direccion": cliente.direccion,
+                "ciudad": cliente.ciudad,
+                "sector": cliente.sector,
+                "limite_credito": str(cliente.limite_credito),
+                "cliente_fiscal": cliente.cliente_fiscal,
+                "version": cliente.version,
+                "sync_status": cliente.sync_status,
+                "sync_cursor": cliente.sync_cursor,
+                "updated_at": cliente.updated_at.isoformat()
+            }
+        }
+
+    except HTTPException:
+        await db.rollback()
+        raise
+
+    except ValueError as error:
+        await db.rollback()
+
+        raise HTTPException(
+            status_code=400,
+            detail=str(error)
+        )
+
+    except Exception:
+        await db.rollback()
+
+        logger.exception("ERROR ACTUALIZANDO CLIENTE")
+
+        raise HTTPException(
+            status_code=500,
+            detail="Error interno al actualizar el cliente"
+        )
