@@ -32249,3 +32249,106 @@ async def actualizar_cliente(
             status_code=500,
             detail="Error interno al actualizar el cliente"
         )
+        
+        
+@app.get("/clientes/{cliente_id}/ventas")
+async def obtener_ventas_cliente(
+    cliente_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db)
+):
+    try:
+        usuario = await obtener_usuario_web_autenticado(request, db)
+
+        empresa_uuid = usuario.empresa_uuid
+
+        if not empresa_uuid:
+            raise HTTPException(
+                status_code=403,
+                detail="El usuario no tiene una empresa asignada"
+            )
+
+        q = await db.execute(
+            select(Cliente).where(
+                Cliente.id == cliente_id,
+                Cliente.empresa_uuid == empresa_uuid
+            )
+        )
+
+        cliente = q.scalar_one_or_none()
+
+        if not cliente:
+            raise HTTPException(
+                status_code=404,
+                detail="No se encontró el cliente"
+            )
+
+        q_ventas = await db.execute(
+            text("""
+                SELECT
+                    v.id,
+                    v.cliente_id,
+                    v.fecha,
+                    v.total,
+                    v.monto_pagado,
+                    v.monto_pendiente,
+
+                    CASE
+                        WHEN COALESCE(dv.total_devuelto, 0) >= COALESCE(v.total, 0) - 0.01
+                            AND COALESCE(dv.total_devoluciones, 0) > 0
+                        THEN 'devuelta'
+                        ELSE v.estado
+                    END AS estado,
+
+                    COALESCE(dv.total_devuelto, 0) AS total_devuelto,
+
+                    CASE
+                        WHEN COALESCE(dv.total_devuelto, 0) >= COALESCE(v.total, 0) - 0.01
+                            AND COALESCE(dv.total_devoluciones, 0) > 0
+                        THEN TRUE
+                        ELSE FALSE
+                    END AS devolucion_total
+
+                FROM ventas v
+
+                LEFT JOIN (
+                    SELECT
+                        venta_id,
+                        SUM(total) AS total_devuelto,
+                        COUNT(*) AS total_devoluciones
+                    FROM devoluciones
+                    WHERE estado = 'completada'
+                    GROUP BY venta_id
+                ) dv ON dv.venta_id = v.id
+
+                WHERE v.cliente_id = :cliente_id
+                  AND v.empresa_uuid = :empresa_uuid
+
+                ORDER BY v.fecha DESC, v.id DESC
+            """),
+            {
+                "cliente_id": cliente_id,
+                "empresa_uuid": str(empresa_uuid)
+            }
+        )
+
+        ventas = [
+            dict(row)
+            for row in q_ventas.mappings().all()
+        ]
+
+        return {
+            "ok": True,
+            "ventas": ventas
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as e:
+        print("ERROR OBTENIENDO VENTAS DEL CLIENTE:", str(e))
+
+        raise HTTPException(
+            status_code=500,
+            detail="No se pudieron obtener las ventas del cliente"
+        )
