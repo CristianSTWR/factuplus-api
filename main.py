@@ -31701,7 +31701,6 @@ async def cargar_clientes(
 ):
     try:
         usuario = await obtener_usuario_web_autenticado(request, db)
-
         empresa_uuid = usuario.empresa_uuid
 
         if not empresa_uuid:
@@ -31713,10 +31712,6 @@ async def cargar_clientes(
         pagina = max(1, pagina)
         limite = max(1, min(limite, 100))
         offset = (pagina - 1) * limite
-
-        # =========================
-        # FILTROS
-        # =========================
 
         condiciones = [
             "c.empresa_uuid = :empresa_uuid",
@@ -31743,13 +31738,10 @@ async def cargar_clientes(
             CASE
                 WHEN c.estado_credito = 'bloqueado'
                     THEN 'bloqueado'
-
                 WHEN c.estado_credito = 'moroso'
                     THEN 'moroso'
-
-                WHEN COALESCE(vp.balance, 0) > 0
+                WHEN COALESCE(vp.balance, 0) > 0.01
                     THEN 'con_saldo'
-
                 ELSE 'al_dia'
             END
         """
@@ -31758,17 +31750,16 @@ async def cargar_clientes(
             condiciones.append(
                 f"{estado_credito_sql} = :estado_credito"
             )
-
             params["estado_credito"] = estado_credito
 
         if balance == "sin_deuda":
             condiciones.append(
-                "COALESCE(vp.balance, 0) <= 0"
+                "COALESCE(vp.balance, 0) <= 0.01"
             )
 
         elif balance == "con_deuda":
             condiciones.append(
-                "COALESCE(vp.balance, 0) > 0"
+                "COALESCE(vp.balance, 0) > 0.01"
             )
 
         if actividad == "activos":
@@ -31778,10 +31769,6 @@ async def cargar_clientes(
             condiciones.append("c.activo = false")
 
         where_sql = " AND ".join(condiciones)
-
-        # =========================
-        # ORDENAMIENTO
-        # =========================
 
         ordenamientos = {
             "nombre": "c.nombre ASC",
@@ -31796,26 +31783,16 @@ async def cargar_clientes(
             ordenamientos["nombre"]
         )
 
-        # =========================
-        # JOINS
-        # =========================
-
         joins = """
             LEFT JOIN (
                 SELECT
                     v.cliente_id,
 
-                    COALESCE(
-                        SUM(v.total),
-                        0
-                    ) AS total_comprado,
+                    COALESCE(SUM(v.total), 0) AS total_comprado,
 
                     COUNT(*)::INTEGER AS cantidad_compras,
 
-                    COALESCE(
-                        AVG(v.total),
-                        0
-                    ) AS ticket_promedio,
+                    COALESCE(AVG(v.total), 0) AS ticket_promedio,
 
                     MAX(v.fecha) AS ultima_compra
 
@@ -31838,7 +31815,7 @@ async def cargar_clientes(
                         GREATEST(
                             COALESCE(v.monto_pendiente, 0) -
                             CASE
-                                WHEN LOWER(v.tipo_pago) = 'credito'
+                                WHEN LOWER(COALESCE(v.tipo_pago, '')) = 'credito'
                                     THEN COALESCE(dv.total_devuelto, 0)
                                 ELSE 0
                             END,
@@ -31850,12 +31827,12 @@ async def cargar_clientes(
                         WHERE GREATEST(
                             COALESCE(v.monto_pendiente, 0) -
                             CASE
-                                WHEN LOWER(v.tipo_pago) = 'credito'
+                                WHEN LOWER(COALESCE(v.tipo_pago, '')) = 'credito'
                                     THEN COALESCE(dv.total_devuelto, 0)
                                 ELSE 0
                             END,
                             0
-                        ) > 0
+                        ) > 0.01
                     ) AS cantidad_pendiente
 
                 FROM ventas v
@@ -31903,17 +31880,10 @@ async def cargar_clientes(
             ) dc ON dc.cliente_id = c.id
         """
 
-        # =========================
-        # TOTAL CLIENTES
-        # =========================
-
         count_query = text(f"""
             SELECT COUNT(*)::int
-
             FROM clientes c
-
             {joins}
-
             WHERE {where_sql}
         """)
 
@@ -31924,16 +31894,8 @@ async def cargar_clientes(
 
         total = count_result.scalar() or 0
 
-        # =========================
-        # PAGINACION
-        # =========================
-
         params["limite"] = limite
         params["offset"] = offset
-
-        # =========================
-        # CONSULTAR CLIENTES
-        # =========================
 
         data_query = text(f"""
             SELECT
@@ -31949,15 +31911,9 @@ async def cargar_clientes(
                 c.cliente_fiscal,
                 c.limite_credito,
 
-                COALESCE(
-                    vp.balance,
-                    0
-                ) AS balance,
+                COALESCE(vp.balance, 0) AS balance,
 
-                COALESCE(
-                    vp.cantidad_pendiente,
-                    0
-                ) AS cantidad_pendiente,
+                COALESCE(vp.cantidad_pendiente, 0) AS cantidad_pendiente,
 
                 {estado_credito_sql} AS estado_credito,
 
@@ -32035,8 +31991,7 @@ async def cargar_clientes(
         raise HTTPException(
             status_code=500,
             detail="Error interno al cargar los clientes"
-        )
-        
+        )      
         
 """ PERMISOS """
 
