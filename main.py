@@ -31814,11 +31814,7 @@ async def cargar_clientes(
                     SUM(
                         GREATEST(
                             COALESCE(v.monto_pendiente, 0) -
-                            CASE
-                                WHEN LOWER(COALESCE(v.tipo_pago, '')) = 'credito'
-                                    THEN COALESCE(dv.total_devuelto, 0)
-                                ELSE 0
-                            END,
+                            COALESCE(dv.total_devuelto, 0),
                             0
                         )
                     ) AS balance,
@@ -31826,11 +31822,7 @@ async def cargar_clientes(
                     COUNT(*) FILTER (
                         WHERE GREATEST(
                             COALESCE(v.monto_pendiente, 0) -
-                            CASE
-                                WHEN LOWER(COALESCE(v.tipo_pago, '')) = 'credito'
-                                    THEN COALESCE(dv.total_devuelto, 0)
-                                ELSE 0
-                            END,
+                            COALESCE(dv.total_devuelto, 0),
                             0
                         ) > 0.01
                     ) AS cantidad_pendiente
@@ -31991,7 +31983,8 @@ async def cargar_clientes(
         raise HTTPException(
             status_code=500,
             detail="Error interno al cargar los clientes"
-        )      
+        )
+   
         
 """ PERMISOS """
 
@@ -32204,8 +32197,8 @@ async def actualizar_cliente(
             status_code=500,
             detail="Error interno al actualizar el cliente"
         )
-        
-        
+  
+  
 @app.get("/clientes/{cliente_id}/ventas")
 async def obtener_ventas_cliente(
     cliente_id: str,
@@ -32246,11 +32239,17 @@ async def obtener_ventas_cliente(
                     v.fecha,
                     v.total,
                     v.monto_pagado,
-                    v.monto_pendiente,
+
+                    GREATEST(
+                        COALESCE(v.monto_pendiente, 0) -
+                        COALESCE(dv.total_devuelto, 0),
+                        0
+                    ) AS monto_pendiente,
 
                     CASE
-                        WHEN COALESCE(dv.total_devuelto, 0) >= COALESCE(v.total, 0) - 0.01
-                            AND COALESCE(dv.total_devoluciones, 0) > 0
+                        WHEN COALESCE(dv.total_devuelto, 0) >=
+                             COALESCE(v.total, 0) - 0.01
+                             AND COALESCE(dv.total_devoluciones, 0) > 0
                         THEN 'devuelta'
                         ELSE v.estado
                     END AS estado,
@@ -32258,8 +32257,9 @@ async def obtener_ventas_cliente(
                     COALESCE(dv.total_devuelto, 0) AS total_devuelto,
 
                     CASE
-                        WHEN COALESCE(dv.total_devuelto, 0) >= COALESCE(v.total, 0) - 0.01
-                            AND COALESCE(dv.total_devoluciones, 0) > 0
+                        WHEN COALESCE(dv.total_devuelto, 0) >=
+                             COALESCE(v.total, 0) - 0.01
+                             AND COALESCE(dv.total_devoluciones, 0) > 0
                         THEN TRUE
                         ELSE FALSE
                     END AS devolucion_total
@@ -32301,7 +32301,10 @@ async def obtener_ventas_cliente(
         raise
 
     except Exception as e:
-        print("ERROR OBTENIENDO VENTAS DEL CLIENTE:", str(e))
+        print(
+            "ERROR OBTENIENDO VENTAS DEL CLIENTE:",
+            str(e)
+        )
 
         raise HTTPException(
             status_code=500,
