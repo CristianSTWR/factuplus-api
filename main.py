@@ -32513,3 +32513,100 @@ async def registrar_cliente(
             status_code=500,
             detail="Error interno al registrar el cliente"
         )
+        
+        
+@app.get("/clientes/{cliente_id}/abonos")
+async def obtener_abonos_cliente(
+    cliente_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db)
+):
+    try:
+        usuario = await obtener_usuario_web_autenticado(request, db)
+
+        empresa_uuid = usuario.empresa_uuid
+
+        if not empresa_uuid:
+            raise HTTPException(
+                status_code=403,
+                detail="El usuario no tiene una empresa asignada"
+            )
+
+        if not cliente_id:
+            raise HTTPException(
+                status_code=400,
+                detail="El cliente es obligatorio"
+            )
+
+        q = await db.execute(
+            select(Cliente.id).where(
+                Cliente.id == cliente_id,
+                Cliente.empresa_uuid == empresa_uuid
+            )
+        )
+
+        cliente = q.scalar_one_or_none()
+
+        if not cliente:
+            raise HTTPException(
+                status_code=404,
+                detail="No se encontró el cliente"
+            )
+
+        q_abonos = await db.execute(
+            text("""
+                SELECT
+                    a.id,
+                    a.empresa_uuid,
+                    a.cliente_id,
+                    a.venta_id,
+                    a.monto_total,
+                    a.usuario_id,
+                    u.usuario AS usuario_nombre,
+                    a.caja_id,
+                    a.observacion,
+                    a.estado,
+                    a.fecha,
+                    a.created_at,
+                    a.updated_at
+
+                FROM abonos_clientes a
+
+                LEFT JOIN usuarios u
+                    ON u.id = a.usuario_id
+                    AND u.empresa_uuid = a.empresa_uuid
+
+                WHERE a.cliente_id = :cliente_id
+                  AND a.empresa_uuid = :empresa_uuid
+
+                ORDER BY a.fecha DESC, a.id DESC
+            """),
+            {
+                "cliente_id": cliente_id,
+                "empresa_uuid": str(empresa_uuid)
+            }
+        )
+
+        abonos = [
+            dict(row)
+            for row in q_abonos.mappings().all()
+        ]
+
+        return {
+            "ok": True,
+            "abonos": abonos
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as e:
+        print(
+            "ERROR OBTENIENDO ABONOS DEL CLIENTE:",
+            str(e)
+        )
+
+        raise HTTPException(
+            status_code=500,
+            detail="No se pudieron obtener los abonos del cliente"
+        )
