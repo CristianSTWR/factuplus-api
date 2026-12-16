@@ -16,7 +16,7 @@ import smtplib
 from email.message import EmailMessage
 from lxml import etree as _ecf_lxml
 import xmlsec as _ecf_xmlsec
-
+from sqlalchemy import  Integer
 from cryptography import x509 as _ecf_x509
 from cryptography.hazmat.primitives.asymmetric import rsa as _ecf_rsa
 
@@ -32309,4 +32309,207 @@ async def obtener_ventas_cliente(
         raise HTTPException(
             status_code=500,
             detail="No se pudieron obtener las ventas del cliente"
+        )
+ 
+ 
+@app.post("/clientes")
+async def registrar_cliente(
+    request: Request,
+    db: AsyncSession = Depends(get_db)
+):
+    try:
+        usuario = await obtener_usuario_web_autenticado(request, db)
+        empresa_uuid = str(usuario.empresa_uuid)
+
+        datos = await request.json()
+
+        if not isinstance(datos, dict):
+            raise ValueError("Los datos del cliente no son válidos")
+
+        nombre = str(datos.get("nombre") or "").strip()
+
+        documento = str(datos.get("documento") or "").strip()
+        documento = "".join(documento.split())
+
+        telefono = datos.get("telefono")
+        email = datos.get("email") or datos.get("correo")
+        direccion = datos.get("direccion")
+        ciudad = datos.get("ciudad")
+        sector = datos.get("sector")
+        cliente_fiscal = datos.get("cliente_fiscal", False)
+
+        try:
+            limite_credito = Decimal(
+                str(datos.get("limite_credito") or 0)
+            )
+        except (InvalidOperation, TypeError, ValueError):
+            raise ValueError("El límite de crédito no es válido")
+
+        if not nombre:
+            raise ValueError("El nombre es obligatorio")
+
+        if not limite_credito.is_finite() or limite_credito < 0:
+            raise ValueError("El límite de crédito no es válido")
+
+        if not isinstance(cliente_fiscal, bool):
+            raise ValueError("El tipo de cliente fiscal no es válido")
+
+        if documento:
+            resultado = await db.execute(
+                select(Cliente.id).where(
+                    Cliente.empresa_uuid == empresa_uuid,
+                    Cliente.documento == documento,
+                    Cliente.deleted_at.is_(None)
+                ).limit(1)
+            )
+
+            if resultado.scalar_one_or_none():
+                raise ValueError("Este documento ya está registrado")
+
+        codigo = ""
+
+        if documento:
+            solo_numeros = "".join(
+                c for c in documento if c.isdigit()
+            )
+
+            codigo_base = solo_numeros[-6:].zfill(6)
+
+            codigo_final = codigo_base
+            contador = 1
+
+            while True:
+                existe_codigo = await db.execute(
+                    select(Cliente.id).where(
+                        Cliente.empresa_uuid == empresa_uuid,
+                        Cliente.codigo == codigo_final,
+                        Cliente.deleted_at.is_(None)
+                    ).limit(1)
+                )
+
+                if existe_codigo.scalar_one_or_none() is None:
+                    codigo = codigo_final
+                    break
+
+                nuevo = int(codigo_base) + contador
+
+                codigo_final = str(nuevo).zfill(6)[-6:]
+
+                contador += 1
+
+        else:
+            secuencia = await db.execute(
+                select(
+                    func.coalesce(
+                        func.max(
+                            cast(
+                                func.substring(Cliente.codigo, 2),
+                                Integer
+                            )
+                        ),
+                        0
+                    ) + 1
+                ).where(
+                    Cliente.empresa_uuid == empresa_uuid,
+                    Cliente.codigo.op("~")("^C[0-9]{6}$"),
+                    Cliente.deleted_at.is_(None)
+                )
+            )
+
+            numero = secuencia.scalar_one()
+
+            codigo = "C" + str(numero).zfill(6)[-6:]
+
+        ahora = datetime.now(timezone.utc)
+
+        sync_cursor = await obtener_siguiente_clientes_cursor(
+            db,
+            empresa_uuid
+        )
+
+        cliente = Cliente(
+            id=uuid.uuid4(),
+            empresa_uuid=empresa_uuid,
+            codigo=codigo,
+            nombre=nombre,
+            documento=documento or None,
+            telefono=str(telefono).strip() if telefono else None,
+            email=str(email).strip() if email else None,
+            direccion=str(direccion).strip() if direccion else None,
+            ciudad=str(ciudad).strip() if ciudad else None,
+            sector=str(sector).strip() if sector else None,
+            limite_credito=limite_credito,
+            cliente_fiscal=cliente_fiscal,
+
+            version=1,
+            sync_status="synced",
+            sync_cursor=sync_cursor,
+
+            created_at=ahora,
+            updated_at=ahora,
+            deleted_at=None
+        )
+
+        db.add(cliente)
+
+        await db.flush()
+
+        await db.commit()
+
+        return {
+            "ok": True,
+            "message": "Cliente registrado correctamente",
+            "data": {
+                "id": str(cliente.id),
+                "empresa_uuid": empresa_uuid,
+                "codigo": cliente.codigo,
+                "nombre": cliente.nombre,
+                "documento": cliente.documento,
+                "telefono": cliente.telefono,
+                "email": cliente.email,
+                "direccion": cliente.direccion,
+                "ciudad": cliente.ciudad,
+                "sector": cliente.sector,
+                "limite_credito": str(cliente.limite_credito),
+                "cliente_fiscal": cliente.cliente_fiscal,
+
+                "version": cliente.version,
+                "sync_status": cliente.sync_status,
+                "sync_cursor": cliente.sync_cursor,
+
+                "created_at": cliente.created_at.isoformat() if cliente.created_at else None,
+                "updated_at": cliente.updated_at.isoformat() if cliente.updated_at else None
+            }
+        }
+
+    except HTTPException:
+        await db.rollback()
+        raise
+
+    except ValueError as error:
+        await db.rollback()
+
+        raise HTTPException(
+            status_code=400,
+            detail=str(error)
+        )
+
+    except IntegrityError:
+        await db.rollback()
+
+        logger.exception("CONFLICTO AL REGISTRAR CLIENTE")
+
+        raise HTTPException(
+            status_code=409,
+            detail="No se pudo registrar el cliente porque existe un registro duplicado"
+        )
+
+    except Exception:
+        await db.rollback()
+
+        logger.exception("ERROR REGISTRANDO CLIENTE")
+
+        raise HTTPException(
+            status_code=500,
+            detail="Error interno al registrar el cliente"
         )
