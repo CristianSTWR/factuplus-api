@@ -1340,6 +1340,12 @@ class Pago(Base):
         ForeignKey("ventas.id", ondelete="CASCADE"),
         nullable=False
     )
+    
+    abono_global_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("abonos_clientes.id"),
+        nullable=True
+    )
 
     metodo_pago_id: Mapped[UUID] = mapped_column(
         PG_UUID(as_uuid=True),

@@ -3241,6 +3241,12 @@ async def sync_batch(
                             ),
 
                             venta_id=venta_id,
+                            
+                            abono_global_id=(
+                                UUID(pago_data["abono_global_id"])
+                                if pago_data.get("abono_global_id")
+                                else None
+                            ),
 
                             metodo_pago_id=UUID(
                                 pago_data["metodo_pago_id"]
@@ -9621,6 +9627,11 @@ async def pagos_changes(
                     str(p.cliente_id)
                     if p.cliente_id
                     else None,
+                    
+                "abono_global_id":
+                    str(p.abono_global_id)
+                    if p.abono_global_id
+                    else None,
 
                 "venta_id":
                     str(p.venta_id),
@@ -15845,6 +15856,11 @@ async def restore_pagos_changes(
                 "cliente_id":
                     str(p.cliente_id)
                     if p.cliente_id
+                    else None,
+                    
+                "abono_global_id":
+                    str(p.abono_global_id)
+                    if p.abono_global_id
                     else None,
 
                 "venta_id":
