@@ -32626,3 +32626,174 @@ async def obtener_abonos_cliente(
             status_code=500,
             detail="No se pudieron obtener los abonos del cliente"
         )
+        
+        
+""" SUPLIDORES """
+
+@app.get("/suplidores/cargar")
+async def cargar_suplidores(
+    request: Request,
+    busqueda: str = "",
+    estado: str = "Todos",
+    ordenar: str = "reciente",
+    pagina: int = 1,
+    porPagina: int = 10,
+    db: AsyncSession = Depends(get_db)
+):
+    try:
+        usuario = await obtener_usuario_web_autenticado(request, db)
+        empresa_uuid = usuario.empresa_uuid
+
+        if not empresa_uuid:
+            raise HTTPException(
+                status_code=403,
+                detail="El usuario no tiene una empresa asignada"
+            )
+
+        pagina = max(1, pagina)
+        porPagina = max(1, min(porPagina, 100))
+        offset = (pagina - 1) * porPagina
+
+        condiciones = [
+            "s.empresa_uuid = :empresa_uuid",
+            "s.deleted_at IS NULL"
+        ]
+
+        params = {
+            "empresa_uuid": empresa_uuid
+        }
+
+        if busqueda.strip():
+            condiciones.append("""
+                (
+                    s.nombre ILIKE :busqueda
+                    OR s.rnc ILIKE :busqueda
+                    OR s.contacto ILIKE :busqueda
+                    OR s.correo ILIKE :busqueda
+                    OR s.telefono ILIKE :busqueda
+                )
+            """)
+
+            params["busqueda"] = f"%{busqueda.strip()}%"
+
+        if estado != "Todos":
+            condiciones.append("s.activo = :activo")
+
+            params["activo"] = estado.lower() == "activo"
+
+        where_sql = " AND ".join(condiciones)
+
+        ordenamientos = {
+            "reciente": "s.created_at DESC",
+            "antiguo": "s.created_at ASC",
+            "nombre-asc": "s.nombre ASC",
+            "nombre-desc": "s.nombre DESC"
+        }
+
+        order_by = ordenamientos.get(
+            ordenar,
+            ordenamientos["reciente"]
+        )
+
+        joins = """
+            LEFT JOIN LATERAL (
+                SELECT
+                    c.id,
+                    c.created_at
+                FROM compras c
+                WHERE c.suplidor_id = s.id
+                    AND c.empresa_uuid = :empresa_uuid
+                    AND c.deleted_at IS NULL
+                ORDER BY c.created_at DESC
+                LIMIT 1
+            ) uc ON true
+        """
+
+        count_query = text(f"""
+            SELECT COUNT(*)::int
+            FROM suplidores s
+            WHERE {where_sql}
+        """)
+
+        count_result = await db.execute(
+            count_query,
+            params
+        )
+
+        total = count_result.scalar() or 0
+
+        params["limite"] = porPagina
+        params["offset"] = offset
+
+        data_query = text(f"""
+            SELECT
+                s.id,
+                s.numero_suplidor,
+                s.nombre,
+                s.rnc,
+                s.contacto,
+                s.correo,
+                s.telefono,
+                s.direccion,
+                s.activo,
+                s.created_at,
+                s.updated_at,
+
+                uc.id AS ultima_compra_id,
+                uc.created_at AS ultima_compra_fecha
+
+            FROM suplidores s
+
+            {joins}
+
+            WHERE {where_sql}
+
+            ORDER BY {order_by}
+
+            LIMIT :limite
+            OFFSET :offset
+        """)
+
+        resultado = await db.execute(
+            data_query,
+            params
+        )
+
+        suplidores = [
+            dict(row)
+            for row in resultado.mappings().all()
+        ]
+
+        print(
+            "SUPLIDORES CARGADOS:",
+            {
+                "empresa_uuid": str(empresa_uuid),
+                "total": total,
+                "pagina": pagina,
+                "suplidores": len(suplidores)
+            }
+        )
+
+        return {
+            "ok": True,
+            "data": suplidores,
+            "total": total,
+            "pagina": pagina,
+            "porPagina": porPagina,
+            "totalPaginas": (
+                (total + porPagina - 1) // porPagina
+            )
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as e:
+        print("ERROR CARGANDO SUPLIDORES:", str(e))
+
+        raise HTTPException(
+            status_code=500,
+            detail="Error interno al cargar los suplidores"
+        )
+        
+        
