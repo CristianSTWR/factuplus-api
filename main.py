@@ -31172,6 +31172,7 @@ async def cargar_cajas(
 
 
 
+
 @app.get("/cajas/historial")
 async def obtener_historial_cajas(
     request: Request,
@@ -31193,7 +31194,7 @@ async def obtener_historial_cajas(
             detail="El usuario no tiene una empresa asignada"
         )
 
-    pagina = max(pagina, 1)
+    pagina = max(1, pagina)
     porPagina = max(1, min(porPagina, 100))
 
     condiciones = [
@@ -31234,7 +31235,7 @@ async def obtener_historial_cajas(
         order_by = "monto_esperado ASC"
 
     count_query = text(f"""
-        SELECT COUNT(*) AS total
+        SELECT COUNT(DISTINCT c.id)
         FROM cajas c
         INNER JOIN cajas_config cc
             ON cc.id = c.caja_config_id
@@ -31257,6 +31258,7 @@ async def obtener_historial_cajas(
             c.monto_inicial,
 
             COALESCE(pc.total_cobrado, 0) AS total_vendido,
+
             COALESCE(pc.cantidad_ventas, 0) AS cantidad_ventas,
 
             COALESCE(
@@ -31275,7 +31277,10 @@ async def obtener_historial_cajas(
                 2
             ) AS monto_esperado,
 
-            COALESCE(mc.total_movimientos, 0) AS total_movimientos,
+            COALESCE(
+                mc.total_movimientos,
+                0
+            ) AS total_movimientos,
 
             COALESCE(
                 mc.movimientos_pendientes_autorizacion,
@@ -31332,7 +31337,10 @@ async def obtener_historial_cajas(
 
         LEFT JOIN LATERAL (
             SELECT
-                COALESCE(SUM(p.monto), 0) AS total_cobrado,
+                COALESCE(
+                    SUM(p.monto),
+                    0
+                ) AS total_cobrado,
 
                 COUNT(DISTINCT p.venta_id) AS cantidad_ventas,
 
@@ -31413,6 +31421,7 @@ async def obtener_historial_cajas(
                         GROUP BY
                             p2.metodo_pago_id,
                             mp2.nombre
+
                     ) resumen
                 ), '[]'::jsonb) AS resumen_metodos_pago
 
@@ -31467,6 +31476,7 @@ async def obtener_historial_cajas(
                         )
                     )
                 )
+
         ) pc ON TRUE
 
         LEFT JOIN LATERAL (
@@ -31518,10 +31528,8 @@ async def obtener_historial_cajas(
                                     SELECT 1
                                     FROM ventas v
                                     WHERE v.id = cm.venta_id
-                                        AND COALESCE(v.estado, '') NOT IN (
-                                            'anulada',
-                                            'anulado'
-                                        )
+                                        AND LOWER(COALESCE(v.estado, ''))
+                                            NOT IN ('anulada', 'anulado')
                                 )
                             )
                     ),
@@ -31531,6 +31539,7 @@ async def obtener_historial_cajas(
             FROM caja_movimientos cm
 
             WHERE cm.caja_id = c.id
+
         ) mc ON TRUE
 
         WHERE {where_sql}
@@ -31565,6 +31574,7 @@ async def obtener_historial_cajas(
         "porPagina": porPagina,
         "totalPaginas": (total + porPagina - 1) // porPagina
     }
+
 
 
 @app.get("/cajas/movimientos/cargar")
