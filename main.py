@@ -31481,7 +31481,6 @@ async def obtener_historial_cajas(
                     SUM(cm.monto) FILTER (
                         WHERE cm.tipo = 'ingreso'
                             AND cm.venta_id IS NULL
-                            AND cm.abono_cliente_id IS NULL
                             AND cm.estado_autorizacion IN (
                                 'no_requiere',
                                 'aprobado'
