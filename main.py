@@ -16,6 +16,7 @@ import smtplib
 from email.message import EmailMessage
 from lxml import etree as _ecf_lxml
 import xmlsec as _ecf_xmlsec
+from sqlalchemy.orm import aliased
 from sqlalchemy import  Integer
 from cryptography import x509 as _ecf_x509
 from cryptography.hazmat.primitives.asymmetric import rsa as _ecf_rsa
@@ -23,7 +24,6 @@ from cryptography.hazmat.primitives.asymmetric import rsa as _ecf_rsa
 from pathlib import Path
 
 from lxml import etree as _ecf_lxml
-import xmlsec as _ecf_xmlsec
 
 from OpenSSL import crypto as _ecf_crypto
 
@@ -31169,11 +31169,6 @@ async def cargar_cajas(
 """ CAJAS CONFIGURACIONES """
 
 
-
-
-
-
-
 @app.get("/cajas/historial")
 async def obtener_historial_cajas(
     request: Request,
@@ -31181,12 +31176,19 @@ async def obtener_historial_cajas(
     estado: str = "Todos",
     ordenar: str = "reciente",
     caja_config_id: UUID | None = None,
-    pagina: int = 1,
-    porPagina: int = 10,
+    pagina: int = Query(1, ge=1),
+    por_pagina: int = Query(10, ge=1, le=100),
     db: AsyncSession = Depends(get_db)
 ):
     try:
-        usuario = await obtener_usuario_web_autenticado(request, db)
+        # =========================
+        # AUTENTICACIÓN
+        # =========================
+
+        usuario = await obtener_usuario_web_autenticado(
+            request,
+            db
+        )
 
         empresa_uuid = usuario.empresa_uuid
 
@@ -31197,11 +31199,14 @@ async def obtener_historial_cajas(
             )
 
         pagina = max(1, pagina)
-        porPagina = max(1, min(porPagina, 100))
+        por_pagina = max(1, min(por_pagina, 100))
+
+        # =========================
+        # FILTROS
+        # =========================
 
         condiciones = [
-            "c.empresa_uuid = :empresa_uuid",
-            "cc.empresa_uuid = :empresa_uuid"
+            "c.empresa_uuid = :empresa_uuid"
         ]
 
         params = {
@@ -31209,137 +31214,66 @@ async def obtener_historial_cajas(
         }
 
         if busqueda.strip():
+            termino = busqueda.strip().lstrip("#").strip()
+
             condiciones.append("""
                 (
                     cc.nombre ILIKE :busqueda
                     OR u.nombre ILIKE :busqueda
                     OR CAST(c.id AS TEXT) ILIKE :busqueda
+                    OR CAST(c.numero_sesion AS TEXT) ILIKE :busqueda
                 )
             """)
-            params["busqueda"] = f"%{busqueda.strip()}%"
 
-        if estado != "Todos":
-            condiciones.append("c.estado = :estado")
+            params["busqueda"] = f"%{termino}%"
+
+        if estado and estado.lower() != "todos":
+            condiciones.append(
+                "LOWER(c.estado) = :estado"
+            )
+
             params["estado"] = estado.lower()
 
         if caja_config_id:
             condiciones.append(
                 "c.caja_config_id = :caja_config_id"
             )
+
             params["caja_config_id"] = caja_config_id
 
         where_sql = " AND ".join(condiciones)
 
-        order_by = "c.fecha_apertura DESC NULLS LAST"
+        # =========================
+        # ORDENAMIENTO
+        # =========================
 
-        if ordenar == "antiguo":
-            order_by = "c.fecha_apertura ASC"
-        elif ordenar == "esperado-desc":
-            order_by = "monto_esperado DESC"
-        elif ordenar == "esperado-asc":
-            order_by = "monto_esperado ASC"
+        ordenamientos = {
+            "reciente": """
+                c.fecha_apertura DESC NULLS LAST,
+                c.id DESC
+            """,
+
+            "antiguo": """
+                c.fecha_apertura ASC NULLS LAST,
+                c.id ASC
+            """
+        }
+
+        order_by = ordenamientos.get(
+            ordenar,
+            ordenamientos["reciente"]
+        )
+
+        # =========================
+        # TOTAL DE REGISTROS
+        # =========================
 
         count_query = text(f"""
             SELECT COUNT(DISTINCT c.id)
 
             FROM cajas c
 
-            INNER JOIN cajas_config cc
-                ON cc.id = c.caja_config_id
-
-            LEFT JOIN usuarios u
-                ON u.id = c.usuario_id
-
-            WHERE {where_sql}
-        """)
-
-        total = (
-            await db.execute(
-                count_query,
-                params
-            )
-        ).scalar_one()
-
-        data_query = text(f"""
-            SELECT
-                c.id,
-                c.estado,
-                c.numero_sesion,
-                c.fecha_apertura,
-                c.fecha_cierre,
-                c.monto_inicial,
-
-                COALESCE(pc.total_cobrado, 0) AS total_vendido,
-
-                COALESCE(pc.cantidad_ventas, 0) AS cantidad_ventas,
-
-                COALESCE(
-                    pc.resumen_metodos_pago,
-                    '[]'::jsonb
-                ) AS resumen_metodos_pago,
-
-                ROUND(
-                    (
-                        COALESCE(c.monto_inicial, 0)
-                        + COALESCE(pc.total_efectivo, 0)
-                        + COALESCE(mc.ingresos_efectivo_manuales, 0)
-                        - COALESCE(mc.total_egresos, 0)
-                        - COALESCE(mc.total_devoluciones, 0)
-                    ),
-                    2
-                ) AS monto_esperado,
-
-                COALESCE(
-                    mc.total_movimientos,
-                    0
-                ) AS total_movimientos,
-
-                COALESCE(
-                    mc.movimientos_pendientes_autorizacion,
-                    0
-                ) AS movimientos_pendientes_autorizacion,
-
-                (
-                    COALESCE(
-                        mc.movimientos_pendientes_autorizacion,
-                        0
-                    ) > 0
-                ) AS tiene_pendientes_autorizacion,
-
-                c.monto_contado,
-
-                CASE
-                    WHEN c.monto_contado IS NULL THEN NULL
-
-                    ELSE ROUND(
-                        c.monto_contado - (
-                            COALESCE(c.monto_inicial, 0)
-                            + COALESCE(pc.total_efectivo, 0)
-                            + COALESCE(mc.ingresos_efectivo_manuales, 0)
-                            - COALESCE(mc.total_egresos, 0)
-                            - COALESCE(mc.total_devoluciones, 0)
-                        ),
-                        2
-                    )
-                END AS diferencia,
-
-                c.tipo_cierre,
-                c.motivo_cierre,
-
-                cc.id AS caja_config_id,
-                cc.nombre AS caja_nombre,
-
-                u.id AS usuario_id,
-                u.nombre AS usuario_nombre,
-
-                uc.id AS cerrada_por_id,
-                uc.nombre AS cerrada_por_nombre,
-
-                (c.estado = 'abierta') AS abierta
-
-            FROM cajas c
-
-            INNER JOIN cajas_config cc
+            LEFT JOIN cajas_config cc
                 ON cc.id = c.caja_config_id
                 AND cc.empresa_uuid = :empresa_uuid
 
@@ -31347,116 +31281,233 @@ async def obtener_historial_cajas(
                 ON u.id = c.usuario_id
                 AND u.empresa_uuid = :empresa_uuid
 
-            LEFT JOIN usuarios uc
-                ON uc.id = c.cerrada_por
-                AND uc.empresa_uuid = :empresa_uuid
+            WHERE {where_sql}
+        """)
 
-            LEFT JOIN LATERAL (
+        resultado_total = await db.execute(
+            count_query,
+            params
+        )
 
-                WITH pagos_turno AS (
+        total = int(
+            resultado_total.scalar_one() or 0
+        )
 
-                    SELECT
-                        p.venta_id,
-                        p.metodo_pago_id,
-                        mp.nombre AS metodo_pago,
-                        p.monto
+        total_paginas = max(
+            1,
+            (total + por_pagina - 1) // por_pagina
+        )
 
-                    FROM pagos p
+        pagina = min(
+            pagina,
+            total_paginas
+        )
 
-                    INNER JOIN ventas v
-                        ON v.id = p.venta_id
-                        AND v.empresa_uuid = c.empresa_uuid
+        # =========================
+        # CONSULTA OPTIMIZADA
+        # =========================
 
-                    INNER JOIN metodos_pago mp
-                        ON mp.id = p.metodo_pago_id
-                        AND mp.empresa_uuid = c.empresa_uuid
+        data_query = text(f"""
 
-                    WHERE p.estado = 'aprobado'
-                        AND p.deleted_at IS NULL
-
-                        AND v.deleted_at IS NULL
-
-                        AND LOWER(COALESCE(v.estado, '')) NOT IN (
-                            'anulada',
-                            'anulado'
-                        )
-
-                        AND COALESCE(
-                            p.fecha,
-                            p.created_at
-                        ) >= c.fecha_apertura
-
-                        AND COALESCE(
-                            p.fecha,
-                            p.created_at
-                        ) <= COALESCE(c.fecha_cierre, NOW())
-
-                        AND (
-                            p.abono_global_id IS NULL
-
-                            OR EXISTS (
-                                SELECT 1
-                                FROM abonos_clientes ac
-                                WHERE ac.id = p.abono_global_id
-                                    AND ac.caja_id = c.id
-                            )
-                        )
-                ),
-
-                resumen AS (
-
-                    SELECT
-                        pt.metodo_pago_id,
-                        pt.metodo_pago,
-                        SUM(pt.monto) AS total
-
-                    FROM pagos_turno pt
-
-                    GROUP BY
-                        pt.metodo_pago_id,
-                        pt.metodo_pago
-                )
+            WITH cajas_pagina AS (
 
                 SELECT
+                    c.id,
+                    c.empresa_uuid,
+                    c.caja_config_id,
+                    c.usuario_id,
+                    c.cerrada_por,
+
+                    c.numero_sesion,
+                    c.estado,
+
+                    c.fecha_apertura,
+                    c.fecha_cierre,
+
+                    c.monto_inicial,
+                    c.monto_final,
+                    c.monto_contado,
+
+                    c.tipo_cierre,
+                    c.motivo_cierre,
+
+                    cc.nombre AS caja_nombre,
+
+                    u.nombre AS usuario_nombre,
+
+                    uc.nombre AS cerrada_por_nombre
+
+                FROM cajas c
+
+                LEFT JOIN cajas_config cc
+                    ON cc.id = c.caja_config_id
+                    AND cc.empresa_uuid = :empresa_uuid
+
+                LEFT JOIN usuarios u
+                    ON u.id = c.usuario_id
+                    AND u.empresa_uuid = :empresa_uuid
+
+                LEFT JOIN usuarios uc
+                    ON uc.id = c.cerrada_por
+                    AND uc.empresa_uuid = :empresa_uuid
+
+                WHERE {where_sql}
+
+                ORDER BY {order_by}
+
+                LIMIT :limite
+                OFFSET :offset
+            ),
+
+            -- =========================
+            -- PAGOS DE LAS SESIONES
+            -- =========================
+
+            pagos_turno AS (
+
+                SELECT
+                    cp.id AS caja_id,
+
+                    p.venta_id,
+                    p.metodo_pago_id,
+
+                    mp.nombre AS metodo_pago,
+
+                    p.monto
+
+                FROM cajas_pagina cp
+
+                INNER JOIN pagos p
+                    ON p.empresa_uuid = cp.empresa_uuid
+                    AND p.estado = 'aprobado'
+                    AND p.deleted_at IS NULL
+
+                INNER JOIN ventas v
+                    ON v.id = p.venta_id
+                    AND v.empresa_uuid = cp.empresa_uuid
+                    AND v.deleted_at IS NULL
+
+                INNER JOIN metodos_pago mp
+                    ON mp.id = p.metodo_pago_id
+                    AND mp.empresa_uuid = cp.empresa_uuid
+
+                WHERE
+                    LOWER(COALESCE(v.estado, '')) NOT IN (
+                        'anulada',
+                        'anulado'
+                    )
+
+                    AND COALESCE(
+                        p.fecha,
+                        p.created_at
+                    ) >= cp.fecha_apertura
+
+                    AND COALESCE(
+                        p.fecha,
+                        p.created_at
+                    ) <= COALESCE(
+                        cp.fecha_cierre,
+                        NOW()
+                    )
+
+                    AND (
+                        p.abono_global_id IS NULL
+
+                        OR EXISTS (
+                            SELECT 1
+                            FROM abonos_clientes ac
+
+                            WHERE ac.id = p.abono_global_id
+                                AND ac.caja_id = cp.id
+                        )
+                    )
+            ),
+
+            -- =========================
+            -- TOTALES DE PAGOS
+            -- =========================
+
+            pagos_totales AS (
+
+                SELECT
+                    caja_id,
+
                     COALESCE(
-                        SUM(pt.monto),
+                        SUM(monto),
                         0
                     ) AS total_cobrado,
 
-                    COUNT(DISTINCT pt.venta_id) AS cantidad_ventas,
+                    COUNT(
+                        DISTINCT venta_id
+                    ) AS cantidad_ventas,
 
                     COALESCE(
-                        SUM(pt.monto) FILTER (
-                            WHERE LOWER(TRIM(pt.metodo_pago)) = 'efectivo'
+                        SUM(monto) FILTER (
+                            WHERE LOWER(TRIM(metodo_pago)) = 'efectivo'
                         ),
                         0
-                    ) AS total_efectivo,
+                    ) AS total_efectivo
+
+                FROM pagos_turno
+
+                GROUP BY caja_id
+            ),
+
+            -- =========================
+            -- AGRUPAR MÉTODOS DE PAGO
+            -- =========================
+
+            pagos_metodos AS (
+
+                SELECT
+                    caja_id,
+                    metodo_pago_id,
+                    metodo_pago,
+
+                    SUM(monto) AS total
+
+                FROM pagos_turno
+
+                GROUP BY
+                    caja_id,
+                    metodo_pago_id,
+                    metodo_pago
+            ),
+
+            resumen_metodos AS (
+
+                SELECT
+                    caja_id,
 
                     COALESCE(
-                        (
-                            SELECT jsonb_agg(
-                                jsonb_build_object(
-                                    'metodo_pago_id', r.metodo_pago_id,
-                                    'metodo_pago', r.metodo_pago,
-                                    'total', r.total
-                                )
-                                ORDER BY r.metodo_pago
+                        JSONB_AGG(
+                            JSONB_BUILD_OBJECT(
+                                'metodo_pago_id', metodo_pago_id,
+                                'metodo_pago', metodo_pago,
+                                'total', total
                             )
-                            FROM resumen r
+                            ORDER BY metodo_pago
                         ),
                         '[]'::jsonb
                     ) AS resumen_metodos_pago
 
-                FROM pagos_turno pt
+                FROM pagos_metodos
 
-            ) pc ON TRUE
+                GROUP BY caja_id
+            ),
 
-            LEFT JOIN LATERAL (
+            -- =========================
+            -- MOVIMIENTOS DE CAJA
+            -- =========================
+
+            movimientos_resumen AS (
 
                 SELECT
-                    COUNT(*) AS total_movimientos,
+                    cp.id AS caja_id,
 
-                    COUNT(*) FILTER (
+                    COUNT(cm.id) AS total_movimientos,
+
+                    COUNT(cm.id) FILTER (
                         WHERE cm.estado_autorizacion = 'pendiente'
                     ) AS movimientos_pendientes_autorizacion,
 
@@ -31506,38 +31557,220 @@ async def obtener_historial_cajas(
 
                                     OR EXISTS (
                                         SELECT 1
+
                                         FROM ventas v
+
                                         WHERE v.id = cm.venta_id
-                                            AND v.empresa_uuid = c.empresa_uuid
-                                            AND LOWER(COALESCE(v.estado, ''))
-                                                NOT IN (
-                                                    'anulada',
-                                                    'anulado'
-                                                )
+
+                                            AND v.empresa_uuid = cp.empresa_uuid
+
+                                            AND LOWER(
+                                                COALESCE(v.estado, '')
+                                            ) NOT IN (
+                                                'anulada',
+                                                'anulado'
+                                            )
                                     )
                                 )
                         ),
                         0
                     ) AS total_devoluciones
 
-                FROM caja_movimientos cm
+                FROM cajas_pagina cp
 
-                WHERE cm.caja_id = c.id
+                LEFT JOIN caja_movimientos cm
+                    ON cm.caja_id = cp.id
+                    AND cm.empresa_uuid = cp.empresa_uuid
 
-            ) mc ON TRUE
+                GROUP BY cp.id
+            )
 
-            WHERE {where_sql}
+            -- =========================
+            -- RESULTADO FINAL
+            -- =========================
 
-            ORDER BY {order_by}
+            SELECT
 
-            LIMIT :limite
-            OFFSET :offset
+                cp.id,
+                cp.estado,
+                cp.numero_sesion,
+
+                cp.fecha_apertura,
+                cp.fecha_cierre,
+
+                cp.monto_inicial,
+                cp.monto_final,
+                cp.monto_contado,
+
+                cp.tipo_cierre,
+                cp.motivo_cierre,
+
+                cp.caja_config_id,
+                cp.usuario_id,
+                cp.cerrada_por,
+
+                cp.caja_nombre,
+                cp.usuario_nombre,
+                cp.cerrada_por_nombre,
+
+                COALESCE(
+                    pt.total_cobrado,
+                    0
+                ) AS total_vendido,
+
+                COALESCE(
+                    pt.total_cobrado,
+                    0
+                ) AS total_cobrado,
+
+                COALESCE(
+                    pt.cantidad_ventas,
+                    0
+                ) AS cantidad_ventas,
+
+                COALESCE(
+                    pt.total_efectivo,
+                    0
+                ) AS total_efectivo,
+
+                COALESCE(
+                    rm.resumen_metodos_pago,
+                    '[]'::jsonb
+                ) AS resumen_metodos_pago,
+
+                COALESCE(
+                    mr.total_movimientos,
+                    0
+                ) AS total_movimientos,
+
+                COALESCE(
+                    mr.movimientos_pendientes_autorizacion,
+                    0
+                ) AS movimientos_pendientes_autorizacion,
+
+                (
+                    COALESCE(
+                        mr.movimientos_pendientes_autorizacion,
+                        0
+                    ) > 0
+                ) AS tiene_pendientes_autorizacion,
+
+                COALESCE(
+                    mr.ingresos_efectivo_manuales,
+                    0
+                ) AS ingresos_efectivo_manuales,
+
+                COALESCE(
+                    mr.total_egresos,
+                    0
+                ) AS total_egresos,
+
+                COALESCE(
+                    mr.total_devoluciones,
+                    0
+                ) AS total_devoluciones,
+
+                ROUND(
+                    (
+                        COALESCE(cp.monto_inicial, 0)
+
+                        + COALESCE(pt.total_efectivo, 0)
+
+                        + COALESCE(
+                            mr.ingresos_efectivo_manuales,
+                            0
+                        )
+
+                        - COALESCE(
+                            mr.total_egresos,
+                            0
+                        )
+
+                        - COALESCE(
+                            mr.total_devoluciones,
+                            0
+                        )
+                    ),
+                    2
+                ) AS monto_esperado_efectivo,
+
+                ROUND(
+                    (
+                        COALESCE(cp.monto_inicial, 0)
+
+                        + COALESCE(pt.total_efectivo, 0)
+
+                        + COALESCE(
+                            mr.ingresos_efectivo_manuales,
+                            0
+                        )
+
+                        - COALESCE(
+                            mr.total_egresos,
+                            0
+                        )
+
+                        - COALESCE(
+                            mr.total_devoluciones,
+                            0
+                        )
+                    ),
+                    2
+                ) AS monto_esperado,
+
+                CASE
+                    WHEN cp.monto_contado IS NULL
+                    THEN NULL
+
+                    ELSE ROUND(
+                        cp.monto_contado - (
+
+                            COALESCE(cp.monto_inicial, 0)
+
+                            + COALESCE(pt.total_efectivo, 0)
+
+                            + COALESCE(
+                                mr.ingresos_efectivo_manuales,
+                                0
+                            )
+
+                            - COALESCE(
+                                mr.total_egresos,
+                                0
+                            )
+
+                            - COALESCE(
+                                mr.total_devoluciones,
+                                0
+                            )
+
+                        ),
+                        2
+                    )
+                END AS diferencia,
+
+                (cp.estado = 'abierta') AS abierta
+
+            FROM cajas_pagina cp
+
+            LEFT JOIN pagos_totales pt
+                ON pt.caja_id = cp.id
+
+            LEFT JOIN resumen_metodos rm
+                ON rm.caja_id = cp.id
+
+            LEFT JOIN movimientos_resumen mr
+                ON mr.caja_id = cp.id
+
+            ORDER BY cp.fecha_apertura DESC NULLS LAST,
+                     cp.id DESC
+
         """)
 
         params_data = {
             **params,
-            "limite": porPagina,
-            "offset": (pagina - 1) * porPagina
+            "limite": por_pagina,
+            "offset": (pagina - 1) * por_pagina
         }
 
         resultado = await db.execute(
@@ -31545,27 +31778,206 @@ async def obtener_historial_cajas(
             params_data
         )
 
-        data = [
-            dict(row)
-            for row in resultado.mappings().all()
-        ]
+        filas = resultado.mappings().all()
+
+        # =========================
+        # SERIALIZAR RESULTADOS
+        # =========================
+
+        data = []
+
+        for fila in filas:
+
+            data.append({
+
+                "id": str(fila["id"]),
+
+                "numero_sesion": fila["numero_sesion"],
+
+                "estado": fila["estado"],
+
+                "abierta": fila["abierta"],
+
+                # =========================
+                # FECHAS
+                # =========================
+
+                "fecha_apertura": (
+                    fila["fecha_apertura"].isoformat()
+                    if fila["fecha_apertura"]
+                    else None
+                ),
+
+                "fecha_cierre": (
+                    fila["fecha_cierre"].isoformat()
+                    if fila["fecha_cierre"]
+                    else None
+                ),
+
+                # =========================
+                # MONTOS
+                # =========================
+
+                "monto_inicial": float(
+                    fila["monto_inicial"] or 0
+                ),
+
+                "monto_final": (
+                    float(fila["monto_final"])
+                    if fila["monto_final"] is not None
+                    else None
+                ),
+
+                "monto_esperado": float(
+                    fila["monto_esperado"] or 0
+                ),
+
+                "monto_esperado_efectivo": float(
+                    fila["monto_esperado_efectivo"] or 0
+                ),
+
+                "monto_contado": (
+                    float(fila["monto_contado"])
+                    if fila["monto_contado"] is not None
+                    else None
+                ),
+
+                "diferencia": (
+                    float(fila["diferencia"])
+                    if fila["diferencia"] is not None
+                    else None
+                ),
+
+                # =========================
+                # VENTAS Y PAGOS
+                # =========================
+
+                "total_vendido": float(
+                    fila["total_vendido"] or 0
+                ),
+
+                "total_cobrado": float(
+                    fila["total_cobrado"] or 0
+                ),
+
+                "cantidad_ventas": int(
+                    fila["cantidad_ventas"] or 0
+                ),
+
+                "total_efectivo": float(
+                    fila["total_efectivo"] or 0
+                ),
+
+                "resumen_metodos_pago": (
+                    fila["resumen_metodos_pago"] or []
+                ),
+
+                # =========================
+                # MOVIMIENTOS
+                # =========================
+
+                "total_movimientos": int(
+                    fila["total_movimientos"] or 0
+                ),
+
+                "movimientos_pendientes_autorizacion": int(
+                    fila["movimientos_pendientes_autorizacion"] or 0
+                ),
+
+                "tiene_pendientes_autorizacion": bool(
+                    fila["tiene_pendientes_autorizacion"]
+                ),
+
+                "ingresos_efectivo_manuales": float(
+                    fila["ingresos_efectivo_manuales"] or 0
+                ),
+
+                "total_ingresos": float(
+                    fila["ingresos_efectivo_manuales"] or 0
+                ),
+
+                "total_egresos": float(
+                    fila["total_egresos"] or 0
+                ),
+
+                "total_devoluciones": float(
+                    fila["total_devoluciones"] or 0
+                ),
+
+                # =========================
+                # CIERRE
+                # =========================
+
+                "tipo_cierre": fila["tipo_cierre"],
+
+                "motivo_cierre": fila["motivo_cierre"],
+
+                # =========================
+                # CAJA
+                # =========================
+
+                "caja_config_id": (
+                    str(fila["caja_config_id"])
+                    if fila["caja_config_id"]
+                    else None
+                ),
+
+                "caja_nombre": (
+                    fila["caja_nombre"]
+                    or "Caja no identificada"
+                ),
+
+                # =========================
+                # CAJERO
+                # =========================
+
+                "usuario_id": (
+                    str(fila["usuario_id"])
+                    if fila["usuario_id"]
+                    else None
+                ),
+
+                "usuario_nombre": (
+                    fila["usuario_nombre"]
+                    or "Usuario no identificado"
+                ),
+
+                # =========================
+                # CERRADA POR
+                # =========================
+
+                "cerrada_por_id": (
+                    str(fila["cerrada_por"])
+                    if fila["cerrada_por"]
+                    else None
+                ),
+
+                "cerrada_por_nombre": (
+                    (
+                        fila["cerrada_por_nombre"]
+                        or "Usuario no identificado"
+                    )
+                    if fila["cerrada_por"]
+                    else None
+                )
+            })
 
         return {
             "ok": True,
             "data": data,
             "total": total,
             "pagina": pagina,
-            "porPagina": porPagina,
-            "totalPaginas": (
-                (total + porPagina - 1) // porPagina
-            )
+            "porPagina": por_pagina,
+            "totalPaginas": total_paginas
         }
 
     except HTTPException:
         raise
 
     except Exception:
-        logger.exception("ERROR EN HISTORIAL DE CAJAS")
+        logger.exception(
+            "ERROR EN HISTORIAL DE CAJAS"
+        )
 
         raise HTTPException(
             status_code=500,
@@ -32975,6 +33387,133 @@ async def registrar_cliente(
             detail="Error interno al registrar el cliente"
         )
         
+@app.delete("/clientes/{cliente_id}")
+async def eliminar_cliente(
+    cliente_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db)
+):
+    try:
+        usuario = await obtener_usuario_web_autenticado(request, db)
+        empresa_uuid = str(usuario.empresa_uuid)
+
+        datos = await request.json()
+
+        contraseña = str(
+            datos.get("contraseña", "")
+        ).strip()
+
+        if not contraseña:
+            raise HTTPException(
+                status_code=400,
+                detail="La contraseña es requerida"
+            )
+
+        usuario_db = await db.execute(
+            select(User).where(
+                User.id == usuario.id,
+                User.empresa_uuid == empresa_uuid
+            )
+        )
+
+        user = usuario_db.scalar_one_or_none()
+
+        if not user:
+            raise HTTPException(
+                status_code=401,
+                detail="Usuario no encontrado"
+            )
+
+        if not pwd_context.verify(
+            contraseña,
+            user.password_hash
+        ):
+            raise HTTPException(
+                status_code=401,
+                detail="Contraseña incorrecta"
+            )
+
+        try:
+            cliente_uuid = uuid.UUID(cliente_id)
+        except (ValueError, TypeError):
+            raise ValueError("El ID del cliente no es válido")
+
+        resultado = await db.execute(
+            select(Cliente)
+            .where(
+                Cliente.id == cliente_uuid,
+                Cliente.empresa_uuid == empresa_uuid
+            )
+            .with_for_update()
+            .limit(1)
+        )
+
+        cliente = resultado.scalar_one_or_none()
+
+        if not cliente:
+            raise HTTPException(
+                status_code=404,
+                detail="El cliente no existe"
+            )
+
+        if cliente.deleted_at is not None:
+            raise ValueError("El cliente ya está eliminado")
+
+        ahora = datetime.now(timezone.utc)
+
+        sync_cursor = await obtener_siguiente_clientes_cursor(
+            db,
+            empresa_uuid
+        )
+
+        cliente.deleted_at = ahora
+        cliente.activo = False
+        cliente.version = (cliente.version or 0) + 1
+        cliente.sync_status = "synced"
+        cliente.sync_cursor = sync_cursor
+        cliente.updated_at = ahora
+
+        await db.flush()
+        await db.commit()
+
+        return {
+            "ok": True,
+            "message": "Cliente eliminado correctamente",
+            "data": {
+                "id": str(cliente.id),
+                "empresa_uuid": empresa_uuid,
+                "codigo": cliente.codigo,
+                "nombre": cliente.nombre,
+                "version": cliente.version,
+                "sync_status": cliente.sync_status,
+                "sync_cursor": cliente.sync_cursor,
+                "activo": cliente.activo,
+                "deleted_at": cliente.deleted_at.isoformat(),
+                "updated_at": cliente.updated_at.isoformat()
+            }
+        }
+
+    except HTTPException:
+        await db.rollback()
+        raise
+
+    except ValueError as error:
+        await db.rollback()
+
+        raise HTTPException(
+            status_code=400,
+            detail=str(error)
+        )
+
+    except Exception:
+        await db.rollback()
+
+        logger.exception("ERROR ELIMINANDO CLIENTE")
+
+        raise HTTPException(
+            status_code=500,
+            detail="Error interno al eliminar el cliente"
+        )
         
 @app.get("/clientes/{cliente_id}/abonos")
 async def obtener_abonos_cliente(
